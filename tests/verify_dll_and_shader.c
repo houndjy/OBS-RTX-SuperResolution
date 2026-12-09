@@ -275,15 +275,20 @@ int main(int argc, char **argv)
 	CHECK(pD3DCompile != NULL, "Loaded Windows d3dcompiler_47.dll");
 
 	if (pD3DCompile) {
-		char color_path[MAX_PATH], fx_path[MAX_PATH], nis_path[MAX_PATH];
+		char color_path[MAX_PATH], fx_path[MAX_PATH], nis_path[MAX_PATH], fsrcnnx_path[MAX_PATH], fsrcnnx16_path[MAX_PATH];
 		snprintf(color_path, sizeof(color_path), "%s\\color.effect", data_dir);
 		snprintf(fx_path, sizeof(fx_path), "%s\\rtx_superresolution.effect", data_dir);
 		snprintf(nis_path, sizeof(nis_path), "%s\\nis_upscale.effect", data_dir);
+		snprintf(fsrcnnx_path, sizeof(fsrcnnx_path), "%s\\fsrcnnx_upscale.effect", data_dir);
+		snprintf(fsrcnnx16_path, sizeof(fsrcnnx16_path), "%s\\fsrcnnx16_upscale.effect", data_dir);
 
 		char *color_src = read_entire_file(color_path, NULL);
 		char *fx_src = read_entire_file(fx_path, NULL);
 		char *nis_src = read_entire_file(nis_path, NULL);
-		CHECK(color_src && fx_src && nis_src, "Read color.effect, rtx_superresolution.effect, nis_upscale.effect");
+		char *fsrcnnx_src = read_entire_file(fsrcnnx_path, NULL);
+		char *fsrcnnx16_src = read_entire_file(fsrcnnx16_path, NULL);
+		CHECK(color_src && fx_src && nis_src && fsrcnnx_src && fsrcnnx16_src,
+		      "Read color, rtx_superresolution, nis_upscale, fsrcnnx_upscale, fsrcnnx16_upscale .effect");
 
 		if (color_src && fx_src) {
 			size_t hcap = strlen(color_src) + 2048;
@@ -291,15 +296,26 @@ int main(int argc, char **argv)
 			snprintf(hdr, hcap,
 				 "cbuffer Uniforms : register(b0) {\n"
 				 "  float4x4 ViewProj;\n"
+				 "  float2 src_size;\n"
+				 "  float2 inv_src_size;\n"
 				 "  float multiplier;\n"
 				 "  float sdr_white_nits;\n"
 				 "  float preserve_alpha;\n"
 				 "  float compare_split;\n"
+				 "  float detail_blend;\n"
+				 "  float detail_control;\n"
+				 "  float detail_core;\n"
+				 "  float overshoot_limit;\n"
+				 "  float backproj_strength;\n"
+				 "  float skin_protect;\n"
+				 "  float diag_mode;\n"
 				 "};\n"
 				 "Texture2D image : register(t0);\n"
 				 "Texture2D image_upscaled : register(t1);\n"
 				 "Texture2D alpha_source : register(t2);\n"
+				 "Texture2D backproj_stats : register(t3);\n"
 				 "SamplerState texSampler : register(s0);\n"
+				 "SamplerState pointSampler : register(s1);\n"
 				 "#define TARGET SV_TARGET\n"
 				 "%s\n",
 				 color_src);
@@ -323,6 +339,8 @@ int main(int argc, char **argv)
 				{"PSConvertUnorm", "ps_5_0"},
 				{"PSConvertUnormTonemap", "ps_5_0"},
 				{"PSConvertUnormMultiplyTonemap", "ps_5_0"},
+				{"PSBackProjDown", "ps_5_0"},
+				{"PSBackProjStats", "ps_5_0"},
 			};
 
 			for (size_t i = 0; i < sizeof(shaders) / sizeof(shaders[0]); ++i) {
@@ -349,6 +367,7 @@ int main(int argc, char **argv)
 				"  float2 inv_src_size;\n"
 				"  float2 inv_dst_size;\n"
 				"  float sharpness;\n"
+				"  float chroma_bicubic;\n"
 				"};\n"
 				"Texture2D image : register(t0);\n"
 				"SamplerState texSampler : register(s0);\n"
@@ -376,9 +395,119 @@ int main(int argc, char **argv)
 			free(hlsl);
 		}
 
+		if (fsrcnnx_src) {
+			const char *fsrcnnx_hdr =
+				"cbuffer Uniforms : register(b0) {\n"
+				"  float4x4 ViewProj;\n"
+				"  float2 src_size;\n"
+				"  float2 inv_src_size;\n"
+				"  float2 inv_dst_size;\n"
+				"  float sharpness;\n"
+				"  float chroma_bicubic;\n"
+				"};\n"
+				"Texture2D tex0 : register(t0);\n"
+				"Texture2D tex1 : register(t1);\n"
+				"Texture2D tex2 : register(t2);\n"
+				"SamplerState pointSampler : register(s0);\n"
+				"SamplerState linearSampler : register(s1);\n"
+				"#define TARGET SV_TARGET\n";
+			char *hlsl = preprocess_effect(fsrcnnx_hdr, fsrcnnx_src);
+			const struct { const char *entry; const char *target; } fx_shaders[] = {
+				{"VSDefault", "vs_5_0"},
+				{"PSExtractYCbCr", "ps_5_0"},
+				{"PSFeature1", "ps_5_0"},
+				{"PSFeature2", "ps_5_0"},
+				{"PSMap1_1", "ps_5_0"},
+				{"PSMap1_2", "ps_5_0"},
+				{"PSMap2_1", "ps_5_0"},
+				{"PSMap2_2", "ps_5_0"},
+				{"PSMap3_1", "ps_5_0"},
+				{"PSMap3_2", "ps_5_0"},
+				{"PSMap4_1", "ps_5_0"},
+				{"PSMap4_2", "ps_5_0"},
+				{"PSRes1", "ps_5_0"},
+				{"PSRes2", "ps_5_0"},
+				{"PSSubConv1", "ps_5_0"},
+				{"PSAggregate2x", "ps_5_0"},
+				{"PSResampleRCAS", "ps_5_0"},
+			};
+			for (size_t i = 0; i < sizeof(fx_shaders) / sizeof(fx_shaders[0]); ++i) {
+				ID3DBlob *code = NULL, *errs = NULL;
+				HRESULT hr = pD3DCompile(hlsl, strlen(hlsl), "fsrcnnx_upscale.effect",
+							 NULL, NULL, fx_shaders[i].entry, fx_shaders[i].target,
+							 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errs);
+				if (FAILED(hr) && errs) {
+					printf("    FSRCNNX Shader error (%s): %s\n", fx_shaders[i].entry,
+					       (const char *)errs->lpVtbl->GetBufferPointer(errs));
+				}
+				CHECK(SUCCEEDED(hr) && code != NULL, "Compiled fsrcnnx_upscale    %-28s (%s)",
+				      fx_shaders[i].entry, fx_shaders[i].target);
+				if (code) code->lpVtbl->Release(code);
+				if (errs) errs->lpVtbl->Release(errs);
+			}
+			free(hlsl);
+		}
+
+		if (fsrcnnx16_src) {
+			const char *fsrcnnx16_hdr =
+				"cbuffer Uniforms : register(b0) {\n"
+				"  float4x4 ViewProj;\n"
+				"  float2 src_size;\n"
+				"  float2 inv_src_size;\n"
+				"  float2 inv_dst_size;\n"
+				"  float sharpness;\n"
+				"  float chroma_bicubic;\n"
+				"};\n"
+				"Texture2D tex0 : register(t0);\n"
+				"Texture2D tex1 : register(t1);\n"
+				"Texture2D tex2 : register(t2);\n"
+				"Texture2D tex3 : register(t3);\n"
+				"Texture2D tex4 : register(t4);\n"
+				"SamplerState pointSampler : register(s0);\n"
+				"SamplerState linearSampler : register(s1);\n"
+				"#define TARGET SV_TARGET\n";
+			char *hlsl = preprocess_effect(fsrcnnx16_hdr, fsrcnnx16_src);
+			const struct { const char *entry; const char *target; } fx16_shaders[] = {
+				{"VSDefault", "vs_5_0"},
+				{"PSExtractYCbCr", "ps_5_0"},
+				{"PSFeature1", "ps_5_0"}, {"PSFeature2", "ps_5_0"},
+				{"PSFeature3", "ps_5_0"}, {"PSFeature4", "ps_5_0"},
+				{"PSMap1_1", "ps_5_0"}, {"PSMap1_2", "ps_5_0"},
+				{"PSMap1_3", "ps_5_0"}, {"PSMap1_4", "ps_5_0"},
+				{"PSMap2_1", "ps_5_0"}, {"PSMap2_2", "ps_5_0"},
+				{"PSMap2_3", "ps_5_0"}, {"PSMap2_4", "ps_5_0"},
+				{"PSMap3_1", "ps_5_0"}, {"PSMap3_2", "ps_5_0"},
+				{"PSMap3_3", "ps_5_0"}, {"PSMap3_4", "ps_5_0"},
+				{"PSMap4_1", "ps_5_0"}, {"PSMap4_2", "ps_5_0"},
+				{"PSMap4_3", "ps_5_0"}, {"PSMap4_4", "ps_5_0"},
+				{"PSRes1", "ps_5_0"}, {"PSRes2", "ps_5_0"},
+				{"PSRes3", "ps_5_0"}, {"PSRes4", "ps_5_0"},
+				{"PSSubConv1", "ps_5_0"},
+				{"PSAggregate2x", "ps_5_0"},
+				{"PSResampleRCAS", "ps_5_0"},
+			};
+			for (size_t i = 0; i < sizeof(fx16_shaders) / sizeof(fx16_shaders[0]); ++i) {
+				ID3DBlob *code = NULL, *errs = NULL;
+				HRESULT hr = pD3DCompile(hlsl, strlen(hlsl), "fsrcnnx16_upscale.effect",
+							 NULL, NULL, fx16_shaders[i].entry, fx16_shaders[i].target,
+							 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errs);
+				if (FAILED(hr) && errs) {
+					printf("    FSRCNNX16 Shader error (%s): %s\n", fx16_shaders[i].entry,
+					       (const char *)errs->lpVtbl->GetBufferPointer(errs));
+				}
+				CHECK(SUCCEEDED(hr) && code != NULL, "Compiled fsrcnnx16_upscale  %-28s (%s)",
+				      fx16_shaders[i].entry, fx16_shaders[i].target);
+				if (code) code->lpVtbl->Release(code);
+				if (errs) errs->lpVtbl->Release(errs);
+			}
+			free(hlsl);
+		}
+
 		free(color_src);
 		free(fx_src);
 		free(nis_src);
+		free(fsrcnnx_src);
+		free(fsrcnnx16_src);
 	}
 
 	printf("\nSUMMARY: %d passed, %d failed\n", g_pass, g_fail);

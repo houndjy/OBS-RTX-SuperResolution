@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       create_release:
-        description: 'Create or update GitHub Release (tag v2.2.0 if not on a tag)'
+        description: 'Create or update GitHub Release (tag v2.3.0 if not on a tag)'
         required: false
         default: 'true'
 
@@ -17,7 +17,7 @@ permissions:
 env:
   OBS_VERSION: '33.0.3'
   PLUGIN_NAME: 'rtx-superresolution'
-  PLUGIN_VERSION: '2.2.0'
+  PLUGIN_VERSION: '2.3.0'
 
 jobs:
   build-windows-x64:
@@ -93,7 +93,7 @@ jobs:
           $stage = "dist/win64"
           New-Item -ItemType Directory -Force -Path "$stage/obs-plugins/64bit", "$stage/data/obs-plugins/${{ env.PLUGIN_NAME }}/locale" | Out-Null
           Copy-Item "build/${{ env.PLUGIN_NAME }}.dll" "$stage/obs-plugins/64bit/"
-          Copy-Item "data/color.effect", "data/rtx_superresolution.effect", "data/nis_upscale.effect" "$stage/data/obs-plugins/${{ env.PLUGIN_NAME }}/"
+          Copy-Item "data/color.effect", "data/rtx_superresolution.effect", "data/nis_upscale.effect", "data/fsrcnnx_upscale.effect", "data/fsrcnnx16_upscale.effect" "$stage/data/obs-plugins/${{ env.PLUGIN_NAME }}/"
           Copy-Item "data/locale/en-US.ini", "data/locale/ko-KR.ini" "$stage/data/obs-plugins/${{ env.PLUGIN_NAME }}/locale/"
           Copy-Item "LICENSE", "README.md" "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-windows-x64-obs33.zip" -Force
@@ -161,7 +161,7 @@ jobs:
           BUNDLE="dist/macos/${{ env.PLUGIN_NAME }}.plugin"
           mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources/locale"
           cp "build/${{ env.PLUGIN_NAME }}" "$BUNDLE/Contents/MacOS/${{ env.PLUGIN_NAME }}"
-          cp data/color.effect data/rtx_superresolution.effect data/nis_upscale.effect "$BUNDLE/Contents/Resources/"
+          cp data/color.effect data/rtx_superresolution.effect data/nis_upscale.effect data/fsrcnnx_upscale.effect data/fsrcnnx16_upscale.effect "$BUNDLE/Contents/Resources/"
           cp data/locale/en-US.ini data/locale/ko-KR.ini "$BUNDLE/Contents/Resources/locale/"
 
           cat << 'EOF' > "$BUNDLE/Contents/Info.plist"
@@ -175,8 +175,8 @@ jobs:
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleName</key><string>rtx-superresolution</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>2.2.0</string>
-            <key>CFBundleVersion</key><string>2.2.0</string>
+            <key>CFBundleShortVersionString</key><string>2.3.0</string>
+            <key>CFBundleVersion</key><string>2.3.0</string>
             <key>LSMinimumSystemVersion</key><string>13.0</string>
           </dict>
           </plist>
@@ -224,18 +224,17 @@ jobs:
             - **macOS Apple Silicon (M1–M5 MetalFX)**: `OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip`
 
             ### Highlights
-            - **v2.2.0 D3D11 VSR Stability, Chroma & Probe Overhaul**:
-              - **Fixed `HRESULT 0x80070057` (`E_INVALIDARG`)**: Fixed `ar_texture` missing `GS_RENDER_TARGET` (broke AR + D3D11 VSR), prevented unsupported `RGBA16F` input to NVIDIA VideoProcessor, added GPU-only `CopyResource` fallback for `SR-only`/`TYPELESS` inputs, and auto-reconfigure on dynamic resize mismatch
-              - **Full 4:4:4 Chroma SDR D3D11 VSR**: Removed unnecessary `BGRA (4:4:4) → NV12 (4:2:0)` chroma subsampling in SDR mode (NV12 is now used only when RTX TrueHDR is ON) and stopped calling `kNvidiaTrueHDRInterfaceGUID` when TrueHDR is OFF
-              - **Fixed `상태 새로고침` (Refresh Status) False-Negative Flip**: Protected active single-session VSR state (`nvdlppx.dll` loaded) from being overwritten by 2nd-device probe contention, and explicitly selected NVIDIA DXGI adapter (`0x10DE`) on multi-GPU systems
-              - **Fixed Async Source (`VLC 동영상`) Black Frame on Error**: Added `has_valid_output` guard so failed frames fall back to clean passthrough instead of rendering uninitialized textures
-              - **Fixed RCAS White-Pixel `0/0 = NaN` Bug**: Clamped `PSSharpenRCAS` denominator to `<= -0.0001` (verified 0 NaN/Inf on live RTX 3080 FP32 readback)
-              - **Fixed Maxine `Target 1080p / 1440p / 4K` Validation**: Exact supported Maxine ratios (e.g., `1080p→4K = 2x`, `720p→4K = 3x`) now work seamlessly
-              - **Backend Dropdown Order & Immediate UI Warnings**: Reordered dropdown (`None → Maxine AI SR → Maxine GPU Upscale → D3D11 VSR → Edge-Adaptive + RCAS → MetalFX`) with instant validation message updates
-              - **macOS Apple Silicon MetalFX / OpenGL Fixes**: Added dynamic `MTLPixelFormat` matching & bounds guard in Metal blit path and `GL_SCISSOR_TEST` save/disable/restore around `glBlitFramebuffer`
-            - **v2.1.2**: Fixed D3D11 VSR probe resolution (`640x360 → 1280x720`) + `nvdlppx.dll` verification
-            - **v2.1.1**: Fixed sRGB gamma 2.2 darkening (`gs_enable_framebuffer_srgb`), added `DrawDirectSrgb` for OBS Filter Preview, and fixed Passthrough color-space forwarding
-            - **Platforms**: Windows x64 (NVIDIA RTX 20/30/40/50 + GTX 10/16) & macOS Apple Silicon (M1–M5 MetalFX) for OBS Studio 33.0.3
+            - **v2.3.0 Real-Time Neural CNN (`FSRCNNX 16ch` & `8ch`), Perceptual Detail Control, SSimSuperRes Back-Projection & Skin-Tone Protection**:
+              - **Added `FSRCNNX 16-0-4-1` (16ch High-Quality, RTX 3080 / 4070 Ti recommended) & `FSRCNNX 8-0-4-1` (8ch Lightweight, RTX 3050 / Low Load)** cross-platform FP16 CNN upscaling backends ported from `igv/FSRCNN-TensorFlow` (`LGPL-3.0-or-later`) — zero external SDK required, works on Windows RTX/GTX & macOS Apple Silicon (M1–M5), with optional `FSR_RCAS_DENOISE` post-sharpening and experimental 2×2 Anti-Ringing Catmull-Rom chroma interpolation
+              - **Universal Perceptual-sRGB Detail Control**: Catmull-Rom base separation + Luma Detail Coring (suppresses fine camera ISO noise) + strict **Original 1080p 3×3 Min/Max Overshoot Limiter** (blocks white/dark halos without ringing from Catmull-Rom negative lobes), unified in perceptual sRGB space so OBS Main Canvas/DeckLink and Filter Preview match identically (`MaxDiff ≤ 1/255`)
+              - **SSimSuperRes-Style Structural Back-Projection (`0–100%`, default OFF)**: Lightweight 2-pass low-res (`1080p` FP16, `~0.07 ms` isolated on RTX 3080) area-consistent downscale + 3×3 Gaussian SSIM contrast/residual solver that restores HUD/card stroke & distant detail fidelity against the original source across all SDR backends
+              - **BT.709 `YCbCr` Skin-Tone Protection Mask (`0–100%`, default OFF)**: Zero-extra-pass rotated chroma ellipse mask inside Detail Control that protects human faces/skin from pore over-sharpening while keeping clothing, poker chips, and HUD crisp — verified `0.00` false-positive rate on yellow HUD/chips, red card suits, teal felt, dark knitwear, white cards, and purple LED walls
+              - **Diagnostic Tuning Views**: Added **Amplified Difference (`Diff ×5`)**, **Overshoot Heatmap (Original 3×3 Halos)**, and **Skin-Tone Protection Mask** overlay directly inside OBS
+              - **Added `FSR_RCAS_DENOISE`** to both `nis_upscale.effect` and `fsrcnnx`/`fsrcnnx16` RCAS passes to attenuate 1px camera ISO noise spikes by 50%
+              - **Verified Live on OBS Studio 33.0.3 (RTX 3080, 1080p → 4K 59.94fps)**: Live broadcast A/B verified at `0.7 ms` avg OBS render time with `0 / 26,975 (0.0%)` dropped frames (vs `1.3 ms` & LED moiré artifacts on D3D11 VSR), plus 73/73 automated PE ABI + 67-shader HLSL compilation checks
+              - **Licensing Audit**: Documented upstream `GPL-2.0-or-later` + `FSRCNNX` `LGPL-3.0-or-later` (`GPL-3.0-or-later` combined compatibility) in `docs/licensing.md`; zero proprietary NVIDIA DLLs bundled
+            - **v2.2.0**: D3D11 VSR `0x80070057` fixes, SDR 4:4:4 BGRA direct VSR, `상태 새로고침` single-session contention fix, async source `has_valid_output` guard, RCAS NaN fix, Maxine target presets, macOS MetalFX/OpenGL fixes
+            - **Platforms**: Windows x64 (NVIDIA RTX 20/30/40/50 + GTX 10/16) & macOS Apple Silicon (M1–M5 MetalFX + FSRCNNX) for OBS Studio 33.0.3
           files: |
             release-assets/*.zip
           draft: false

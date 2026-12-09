@@ -1,5 +1,6 @@
 /*
-OBS RTX & Apple Silicon Super Resolution v2.1
+SPDX-License-Identifier: GPL-2.0-or-later
+OBS RTX & Apple Silicon Super Resolution v2.x
 Pure-C scaling, resolution validation, and pixel transfer helper utilities.
 Supports:
   - Windows NVIDIA RTX: Maxine AI SuperRes, Maxine Upscale, Maxine AR, D3D11 RTX VSR + TrueHDR
@@ -25,6 +26,8 @@ extern "C" {
 #define S_TYPE_UP         3 /* Windows NVIDIA RTX: Maxine GPU Upscaling (VFX SDK) */
 #define S_TYPE_NIS_SHADER 4 /* Cross-platform (GTX / RTX / Apple M): Edge-Adaptive + RCAS Shader */
 #define S_TYPE_METALFX    5 /* macOS Apple Silicon (M1-M5): Apple MetalFX Spatial Scaler */
+#define S_TYPE_FSRCNNX    6 /* Cross-platform (RTX / GTX / Apple M): FSRCNNX 8ch Lightweight CNN */
+#define S_TYPE_FSRCNNX16  7 /* Cross-platform (RTX / GTX / Apple M): FSRCNNX 16ch High-Quality CNN */
 
 /* Scale / Output resolution modes */
 #define S_SCALE_NONE        0 /* 1.0x (AR-only or TrueHDR-only) */
@@ -57,7 +60,9 @@ static const uint32_t nv_maxine_resolutions[S_SCALE_MAXINE_N][2][2] = {
 
 static inline bool rtx_backend_supports_arbitrary_scale(int type)
 {
-	return (type == S_TYPE_D3D11_VSR || type == S_TYPE_NIS_SHADER || type == S_TYPE_METALFX);
+	return (type == S_TYPE_D3D11_VSR || type == S_TYPE_NIS_SHADER ||
+		type == S_TYPE_METALFX || type == S_TYPE_FSRCNNX ||
+		type == S_TYPE_FSRCNNX16);
 }
 
 static inline uint32_t rtx_align_even(uint32_t v)

@@ -25,7 +25,7 @@ const char *obs_module_name(void)
 
 const char *obs_module_description(void)
 {
-	return "Super Resolution filter for Windows NVIDIA RTX/GTX (Maxine AI, Native D3D11 VSR+TrueHDR, Edge-Adaptive+RCAS) and macOS Apple Silicon (MetalFX)";
+	return "Super Resolution filter for Windows NVIDIA RTX/GTX (FSRCNNX 16ch/8ch CNN, Maxine AI, Native D3D11 VSR+TrueHDR, Edge-Adaptive+RCAS) and macOS Apple Silicon (MetalFX + FSRCNNX)";
 }
 
 bool obs_module_load(void)

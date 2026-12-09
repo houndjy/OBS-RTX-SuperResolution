@@ -1,5 +1,6 @@
 /*
-OBS RTX & Apple Silicon Super Resolution v2.1.0
+SPDX-License-Identifier: GPL-2.0-or-later
+OBS RTX & Apple Silicon Super Resolution v2.x
 Objective-C ARC implementation of Apple MetalFX Spatial Scaler (MTLFXSpatialScaler)
 for macOS 13+ Apple Silicon (M1 / M2 / M3 / M4 / M5).
 

@@ -1,16 +1,36 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * OBS Super Resolution - Output Composite, Color Space & Universal Detail Control Shader
+ */
 #include "color.effect"
 
 uniform float4x4 ViewProj;
 uniform texture2d image;
 uniform texture2d image_upscaled;
 uniform texture2d alpha_source;
+uniform texture2d backproj_stats;
+uniform float2 src_size;
+uniform float2 inv_src_size;
 uniform float multiplier;
 uniform float sdr_white_nits;
 uniform float preserve_alpha;
 uniform float compare_split;
+uniform float detail_blend;
+uniform float detail_control;
+uniform float detail_core;
+uniform float overshoot_limit;
+uniform float backproj_strength;
+uniform float skin_protect;
+uniform float diag_mode;
 
 sampler_state texSampler {
 	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state pointSampler {
+	Filter   = Point;
 	AddressU = Clamp;
 	AddressV = Clamp;
 };
@@ -73,13 +93,220 @@ float3 SamplePQToLinearRec709Normalized(float2 uv)
 	return rec2020_to_rec709(lin2020);
 }
 
-float4 ApplyCompareSplit(float2 uv, float4 upscaled_rgba, float orig_multiplier)
+float Luma709(float3 c)
 {
+	return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+/*
+ * BT.709 YCbCr rotated skin-tone ellipse mask in perceptual sRGB space.
+ * Isolates fair-to-tan human skin while cleanly rejecting yellow chips/HUD,
+ * red card suits, teal poker felt, purple backgrounds, and neutral/dark clothing.
+ */
+float ComputeSkinMask(float3 rgb_perc)
+{
+	float3 c = saturate(rgb_perc);
+	float y  =  0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+	float cb = -0.1145721 * c.r - 0.3854279 * c.g + 0.5 * c.b;
+	float cr =  0.5 * c.r - 0.4541529 * c.g - 0.0458471 * c.b;
+
+	float dcb = cb - (-0.072);
+	float dcr = cr - 0.095;
+	/* Rotated ellipse axes: saturation axis (-0.60, +0.80), hue axis (+0.80, +0.60) */
+	float u = -0.60 * dcb + 0.80 * dcr;
+	float v =  0.80 * dcb + 0.60 * dcr;
+	float dist = sqrt((u / 0.060) * (u / 0.060) + (v / 0.036) * (v / 0.036));
+	float chroma_mask = 1.0 - smoothstep(0.65, 1.15, dist);
+	float luma_gate = smoothstep(0.10, 0.22, y) * smoothstep(0.98, 0.88, y);
+	return saturate(chroma_mask * luma_gate);
+}
+
+float4 CatmullRomWeights(float t)
+{
+	float t2 = t * t;
+	float t3 = t2 * t;
+	return float4(
+		-0.5 * t3 + t2 - 0.5 * t,
+		 1.5 * t3 - 2.5 * t2 + 1.0,
+		-1.5 * t3 + 2.0 * t2 + 0.5 * t,
+		 0.5 * t3 - 0.5 * t2
+	);
+}
+
+float3 ToPerceptual(float3 c, bool in_linear)
+{
+	float3 safe_c = max(c, float3(0.0, 0.0, 0.0));
+	return in_linear ? srgb_linear_to_nonlinear(safe_c) : safe_c;
+}
+
+float3 FromPerceptual(float3 c, bool in_linear)
+{
+	float3 safe_c = max(c, float3(0.0, 0.0, 0.0));
+	return in_linear ? srgb_nonlinear_to_linear(safe_c) : safe_c;
+}
+
+/*
+ * Computes Catmull-Rom Bicubic base upscaling AND strict 3x3 Min/Max luma bounds
+ * in perceptual sRGB space strictly from the ACTUAL original input texels
+ * (never from Catmull-Rom negative lobes). Guarantees identical behavior between
+ * OBS Main Canvas (Linear) and OBS Filter Preview (Direct sRGB).
+ */
+void SampleOrigCatmullRomAndMinMax3x3(float2 uv, float orig_multiplier, bool in_linear,
+				      out float3 out_base_perc, out float out_mn_y, out float out_mx_y)
+{
+	float2 pos = uv * src_size - float2(0.5, 0.5);
+	float2 base_px = floor(pos);
+	float2 f = pos - base_px;
+
+	float4 wx = CatmullRomWeights(f.x);
+	float4 wy = CatmullRomWeights(f.y);
+
+	/* Select the 3x3 subset centered on the nearest original input texel */
+	int x_lo = (f.x < 0.5) ? 0 : 1;
+	int y_lo = (f.y < 0.5) ? 0 : 1;
+
+	float3 acc_perc = float3(0.0, 0.0, 0.0);
+	float mn_y = 1e6;
+	float mx_y = -1e6;
+
+	for (int j = 0; j < 4; ++j) {
+		float w_row = (j == 0) ? wy.x : ((j == 1) ? wy.y : ((j == 2) ? wy.z : wy.w));
+		float3 row_perc = float3(0.0, 0.0, 0.0);
+		float v_coord = (base_px.y + (float)(j - 1) + 0.5) * inv_src_size.y;
+
+		for (int i = 0; i < 4; ++i) {
+			float w_col = (i == 0) ? wx.x : ((i == 1) ? wx.y : ((i == 2) ? wx.z : wx.w));
+			float u_coord = (base_px.x + (float)(i - 1) + 0.5) * inv_src_size.x;
+			float4 tap = alpha_source.Sample(pointSampler, float2(u_coord, v_coord));
+			float3 tap_rgb = ((tap.a > 0.001) ? (tap.rgb / tap.a) : tap.rgb) * orig_multiplier;
+			float3 tap_perc = ToPerceptual(tap_rgb, in_linear);
+			row_perc += tap_perc * w_col;
+
+			if (i >= x_lo && i <= x_lo + 2 && j >= y_lo && j <= y_lo + 2) {
+				float y_tap = Luma709(tap_perc);
+				mn_y = min(mn_y, y_tap);
+				mx_y = max(mx_y, y_tap);
+			}
+		}
+		acc_perc += row_perc * w_row;
+	}
+
+	out_base_perc = max(acc_perc, float3(0.0, 0.0, 0.0));
+	out_mn_y = mn_y;
+	out_mx_y = mx_y;
+}
+
+float4 ApplyCompareSplit(float2 uv, float4 upscaled_rgba, float orig_multiplier, bool in_linear)
+{
+	/* Fast-path bypass: zero extra texture fetches when all post/diag tools are inactive */
+	if (backproj_strength <= 0.001 && detail_control < 0.5 && detail_blend >= 0.999 &&
+	    diag_mode < 0.5 && compare_split <= 0.001)
+		return upscaled_rgba;
+
+	float out_a = (preserve_alpha > 0.5) ? upscaled_rgba.a : 1.0;
+	float3 ai_rgb = (out_a > 0.001) ? (upscaled_rgba.rgb / out_a) : upscaled_rgba.rgb;
+	float3 ai_perc = ToPerceptual(ai_rgb, in_linear);
+
+	/* Step 1: SSimSuperRes-style Structural Back-Projection (1 bilinear lookup at 4K) */
+	if (backproj_strength > 0.001) {
+		float4 bp = backproj_stats.Sample(texSampler, uv);
+		float y_cur = Luma709(ai_perc);
+		float y_bp = saturate(y_cur + saturate(backproj_strength) * (bp.r + bp.g * (y_cur - bp.b)));
+		ai_perc = saturate(ai_perc + (y_bp - y_cur));
+		float3 bp_out = FromPerceptual(ai_perc, in_linear);
+		upscaled_rgba = float4(bp_out * out_a, out_a);
+	}
+
+	/* Step 2: Universal Detail Control (Catmull-Rom Base + Luma Coring + Skin Protection + Original 3x3 Limiter) */
+	float3 base_perc = ai_perc;
+	float mn_y = 0.0;
+	float mx_y = 1.0;
+	bool has_orig_bounds = false;
+	bool need_heatmap = (diag_mode >= 1.5 && diag_mode < 2.5);
+
+	if (detail_control >= 0.5 || need_heatmap) {
+		SampleOrigCatmullRomAndMinMax3x3(uv, orig_multiplier, in_linear, base_perc, mn_y, mx_y);
+		has_orig_bounds = true;
+
+		if (detail_control >= 0.5) {
+			float skin_m = (skin_protect > 0.001) ? (ComputeSkinMask(base_perc) * saturate(skin_protect)) : 0.0;
+			float eff_core = max(detail_core, 0.0) * (1.0 + 1.5 * skin_m);
+			float eff_strength = saturate(detail_blend) * (1.0 - 0.55 * skin_m);
+
+			float y_ai = Luma709(ai_perc);
+			float y_base = Luma709(base_perc);
+			float d = y_ai - y_base;
+			float d_c = sign(d) * max(abs(d) - eff_core, 0.0);
+			float lim = max(overshoot_limit, 0.0);
+			float y_clamped = clamp(y_base + d_c, mn_y - lim, mx_y + lim);
+			float y_out = lerp(y_base, y_clamped, eff_strength);
+
+			float3 rgb_blend_perc = lerp(base_perc, ai_perc, eff_strength);
+			float y_blend = Luma709(rgb_blend_perc);
+			float3 final_perc = max(rgb_blend_perc + (y_out - y_blend), float3(0.0, 0.0, 0.0));
+			ai_perc = final_perc;
+			float3 final_out = FromPerceptual(final_perc, in_linear);
+			upscaled_rgba = float4(final_out * out_a, out_a);
+		} else if (detail_blend < 0.999) {
+			float3 blended_perc = lerp(base_perc, ai_perc, saturate(detail_blend));
+			ai_perc = blended_perc;
+			float3 final_out = FromPerceptual(blended_perc, in_linear);
+			upscaled_rgba = float4(final_out * out_a, out_a);
+		}
+	} else if (detail_blend < 0.999) {
+		float4 orig_b = alpha_source.Sample(texSampler, uv);
+		orig_b.rgb *= orig_multiplier;
+		if (preserve_alpha <= 0.5)
+			orig_b.a = 1.0;
+		upscaled_rgba = lerp(orig_b, upscaled_rgba, saturate(detail_blend));
+		ai_rgb = (out_a > 0.001) ? (upscaled_rgba.rgb / out_a) : upscaled_rgba.rgb;
+		ai_perc = ToPerceptual(ai_rgb, in_linear);
+	}
+
+	/* Diagnostic Mode 3: YCbCr Skin-Tone Protection Mask Preview */
+	if (diag_mode >= 2.5) {
+		float4 orig_s = alpha_source.Sample(pointSampler, uv);
+		float3 orig_s_rgb = ((orig_s.a > 0.001) ? (orig_s.rgb / orig_s.a) : orig_s.rgb) * orig_multiplier;
+		float3 orig_s_perc = ToPerceptual(orig_s_rgb, in_linear);
+		float sm = ComputeSkinMask(orig_s_perc);
+		float bg = saturate(Luma709(orig_s_perc)) * 0.35;
+		float3 vis_perc = lerp(float3(bg, bg, bg), float3(1.0, 0.25, 0.65), sm);
+		return float4(FromPerceptual(vis_perc, in_linear), 1.0);
+	}
+
+	/* Diagnostic Mode 2: Perceptual sRGB Overshoot / Halo Heatmap vs Original 1080p 3x3 Min/Max */
+	if (need_heatmap && has_orig_bounds) {
+		float y_fin = Luma709(ai_perc);
+		float over = max(y_fin - mx_y, 0.0);
+		float under = max(mn_y - y_fin, 0.0);
+		float bg = saturate(y_fin) * 0.25;
+		float3 heat = float3(0.0, 0.0, 0.0);
+		if (over > 0.0005)
+			heat += float3(1.0, saturate(over * 6.0), 0.0) * saturate(over * 20.0);
+		if (under > 0.0005)
+			heat += float3(0.0, saturate(under * 12.0), 1.0) * saturate(under * 20.0);
+		float3 hm_perc = saturate(float3(bg, bg, bg) + heat);
+		return float4(FromPerceptual(hm_perc, in_linear), 1.0);
+	}
+
+	/* Diagnostic Mode 1: Perceptual Amplified Difference View (|upscaled - original| * 5) */
+	if (diag_mode >= 0.5 && diag_mode < 1.5) {
+		float4 orig_d = alpha_source.Sample(texSampler, uv);
+		float3 orig_d_rgb = ((orig_d.a > 0.001) ? (orig_d.rgb / orig_d.a) : orig_d.rgb) * orig_multiplier;
+		float3 orig_d_perc = ToPerceptual(orig_d_rgb, in_linear);
+		float3 d_perc = saturate(abs(ai_perc - orig_d_perc) * 5.0);
+		return float4(FromPerceptual(d_perc, in_linear), 1.0);
+	}
+
 	if (compare_split <= 0.001)
 		return upscaled_rgba;
 	if (abs(uv.x - compare_split) < 0.0015)
-		return float4(0.15, 0.95, 0.35, 1.0);
+		return float4(FromPerceptual(float3(0.15, 0.95, 0.35), in_linear), 1.0);
 	if (uv.x < compare_split) {
+		if (detail_control >= 0.5 && has_orig_bounds) {
+			float3 base_out = FromPerceptual(base_perc, in_linear);
+			return float4(base_out * out_a, out_a);
+		}
 		float4 orig = alpha_source.Sample(texSampler, uv);
 		orig.rgb *= orig_multiplier;
 		if (preserve_alpha <= 0.5)
@@ -93,19 +320,19 @@ float4 ApplyCompareSplit(float2 uv, float4 upscaled_rgba, float orig_multiplier)
 
 float4 PSImage(FragData f_in) : TARGET
 {
-	return ApplyCompareSplit(f_in.uv, SampleUpscaledSrgbToLinear(f_in.uv), 1.0);
+	return ApplyCompareSplit(f_in.uv, SampleUpscaledSrgbToLinear(f_in.uv), 1.0, true);
 }
 
 float4 PSImageDirectSrgb(FragData f_in) : TARGET
 {
-	return ApplyCompareSplit(f_in.uv, SampleUpscaledDirectSrgb(f_in.uv), 1.0);
+	return ApplyCompareSplit(f_in.uv, SampleUpscaledDirectSrgb(f_in.uv), 1.0, false);
 }
 
 float4 PSImageMultiply(FragData f_in) : TARGET
 {
 	float4 rgba = SampleUpscaledSrgbToLinear(f_in.uv);
 	rgba.rgb *= multiplier;
-	return ApplyCompareSplit(f_in.uv, rgba, multiplier);
+	return ApplyCompareSplit(f_in.uv, rgba, multiplier, true);
 }
 
 float4 PSImageTonemap(FragData f_in) : TARGET
@@ -114,7 +341,7 @@ float4 PSImageTonemap(FragData f_in) : TARGET
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
 	rgba.rgb = rec2020_to_rec709(rgba.rgb);
-	return ApplyCompareSplit(f_in.uv, rgba, 1.0);
+	return ApplyCompareSplit(f_in.uv, rgba, 1.0, true);
 }
 
 float4 PSImageMultiplyTonemap(FragData f_in) : TARGET
@@ -124,21 +351,21 @@ float4 PSImageMultiplyTonemap(FragData f_in) : TARGET
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
 	rgba.rgb = rec2020_to_rec709(rgba.rgb);
-	return ApplyCompareSplit(f_in.uv, rgba, multiplier);
+	return ApplyCompareSplit(f_in.uv, rgba, multiplier, true);
 }
 
 /* -------------------- Linear FP16 (HDR Passthrough) Output Techniques -------------------- */
 
 float4 PSLinear(FragData f_in) : TARGET
 {
-	return ApplyCompareSplit(f_in.uv, SampleUpscaledLinear(f_in.uv), 1.0);
+	return ApplyCompareSplit(f_in.uv, SampleUpscaledLinear(f_in.uv), 1.0, true);
 }
 
 float4 PSLinearMultiply(FragData f_in) : TARGET
 {
 	float4 rgba = SampleUpscaledLinear(f_in.uv);
 	rgba.rgb *= multiplier;
-	return ApplyCompareSplit(f_in.uv, rgba, multiplier);
+	return ApplyCompareSplit(f_in.uv, rgba, multiplier, true);
 }
 
 float4 PSLinearTonemap(FragData f_in) : TARGET
@@ -147,7 +374,7 @@ float4 PSLinearTonemap(FragData f_in) : TARGET
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
 	rgba.rgb = rec2020_to_rec709(rgba.rgb);
-	return ApplyCompareSplit(f_in.uv, rgba, 1.0);
+	return ApplyCompareSplit(f_in.uv, rgba, 1.0, true);
 }
 
 float4 PSLinearMultiplyTonemap(FragData f_in) : TARGET
@@ -157,7 +384,7 @@ float4 PSLinearMultiplyTonemap(FragData f_in) : TARGET
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
 	rgba.rgb = rec2020_to_rec709(rgba.rgb);
-	return ApplyCompareSplit(f_in.uv, rgba, multiplier);
+	return ApplyCompareSplit(f_in.uv, rgba, multiplier, true);
 }
 
 /* -------------------- NVIDIA RTX TrueHDR (ST.2084 PQ Rec.2020) Output Techniques -------------------- */
@@ -167,7 +394,7 @@ float4 PSPQToExtended(FragData f_in) : TARGET
 	float3 lin709 = SamplePQToLinearRec709Normalized(f_in.uv);
 	float scale = 10000.0 / max(sdr_white_nits, 80.0);
 	float a = SampleAlpha(f_in.uv);
-	return ApplyCompareSplit(f_in.uv, float4(lin709 * scale * a, a), 1.0);
+	return ApplyCompareSplit(f_in.uv, float4(lin709 * scale * a, a), 1.0, true);
 }
 
 float4 PSPQToScRGB(FragData f_in) : TARGET
@@ -175,7 +402,7 @@ float4 PSPQToScRGB(FragData f_in) : TARGET
 	float3 lin709 = SamplePQToLinearRec709Normalized(f_in.uv);
 	float scale = 10000.0 / 80.0;
 	float a = SampleAlpha(f_in.uv);
-	return ApplyCompareSplit(f_in.uv, float4(lin709 * scale * a, a), max(sdr_white_nits, 80.0) / 80.0);
+	return ApplyCompareSplit(f_in.uv, float4(lin709 * scale * a, a), max(sdr_white_nits, 80.0) / 80.0, true);
 }
 
 float4 PSPQToSDR(FragData f_in) : TARGET
@@ -188,7 +415,7 @@ float4 PSPQToSDR(FragData f_in) : TARGET
 	float3 mapped2020 = maxRGB_eetf_linear_to_linear(lin2020, 1000.0, max(sdr_white_nits, 80.0));
 	float3 lin709 = saturate(rec2020_to_rec709(mapped2020 * (10000.0 / max(sdr_white_nits, 80.0))));
 	float a = SampleAlpha(f_in.uv);
-	return ApplyCompareSplit(f_in.uv, float4(lin709 * a, a), 1.0);
+	return ApplyCompareSplit(f_in.uv, float4(lin709 * a, a), 1.0, true);
 }
 
 /* -------------------- Cross-Platform Input Conversion Passes (D3D11 / OpenGL / Metal) -------------------- */
@@ -222,6 +449,59 @@ float4 PSConvertUnormMultiplyTonemap(FragData f_in) : TARGET
 	rgb = rec2020_to_rec709(rgb);
 	rgba.rgb = srgb_linear_to_nonlinear(saturate(rgb));
 	return rgba;
+}
+
+/* -------------------- SSimSuperRes-Style Low-Res Structural Back-Projection Passes -------------------- */
+
+/*
+ * Pass 1 (W_in x H_in): Area-consistent downscale of upscaled HR luma (4 quadrant taps)
+ * paired with exact original LR luma in perceptual sRGB space.
+ */
+float4 PSBackProjDown(FragData f_in) : TARGET
+{
+	float y_orig = Luma709(saturate(image.Sample(pointSampler, f_in.uv).rgb));
+	float2 q = inv_src_size * 0.25;
+	float h00 = Luma709(saturate(image_upscaled.Sample(texSampler, f_in.uv + float2(-q.x, -q.y)).rgb));
+	float h10 = Luma709(saturate(image_upscaled.Sample(texSampler, f_in.uv + float2( q.x, -q.y)).rgb));
+	float h01 = Luma709(saturate(image_upscaled.Sample(texSampler, f_in.uv + float2(-q.x,  q.y)).rgb));
+	float h11 = Luma709(saturate(image_upscaled.Sample(texSampler, f_in.uv + float2( q.x,  q.y)).rgb));
+	float l_h = 0.25 * (h00 + h10 + h01 + h11);
+	float l_h2 = 0.25 * (h00 * h00 + h10 * h10 + h01 * h01 + h11 * h11);
+	return float4(y_orig, l_h, l_h2, 1.0);
+}
+
+/*
+ * Pass 2 (W_in x H_in): 3x3 Gaussian SSIM local mean & variance consistency solver.
+ * Outputs: .r = exact pixel residual (Y_L - L_H), .g = SSIM contrast gain (R - 1.0), .b = mu_H.
+ */
+float4 PSBackProjStats(FragData f_in) : TARGET
+{
+	float mu_l = 0.0;
+	float mu_h = 0.0;
+	float mu_l2 = 0.0;
+	float mu_h2 = 0.0;
+	float2 c_lh = float2(0.0, 0.0);
+
+	for (int j = -1; j <= 1; ++j) {
+		float wy = (j == 0) ? 0.5 : 0.25;
+		for (int i = -1; i <= 1; ++i) {
+			float wx = (i == 0) ? 0.5 : 0.25;
+			float w = wx * wy;
+			float2 lh = image.Sample(pointSampler, f_in.uv + float2((float)i, (float)j) * inv_src_size).rg;
+			if (i == 0 && j == 0)
+				c_lh = lh;
+			mu_l  += w * lh.x;
+			mu_h  += w * lh.y;
+			mu_l2 += w * lh.x * lh.x;
+			mu_h2 += w * lh.y * lh.y;
+		}
+	}
+
+	float var_l = max(mu_l2 - mu_l * mu_l, 0.0);
+	float var_h = max(mu_h2 - mu_h * mu_h, 0.0);
+	float r_gain = clamp(sqrt((var_l + 0.0004) / (var_h + 0.0004)), 0.75, 1.35);
+	float err = c_lh.x - c_lh.y;
+	return float4(err, r_gain - 1.0, mu_h, 0.0);
 }
 
 /* -------------------- Techniques -------------------- */
@@ -358,5 +638,23 @@ technique ConvertUnormMultiplyTonemap
 	{
 		vertex_shader = VSDefault(v_in);
 		pixel_shader  = PSConvertUnormMultiplyTonemap(f_in);
+	}
+}
+
+technique BackProjDown
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBackProjDown(f_in);
+	}
+}
+
+technique BackProjStats
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBackProjStats(f_in);
 	}
 }

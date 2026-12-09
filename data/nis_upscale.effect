@@ -1,5 +1,6 @@
 /*
-OBS RTX & Apple Silicon Super Resolution v2.1
+SPDX-License-Identifier: GPL-2.0-or-later
+OBS RTX & Apple Silicon Super Resolution v2.x
 Cross-platform Edge-Adaptive Spatial Upscaler + RCAS Sharpening (GTX / RTX / Apple Silicon)
 Compatible with OBS Direct3D 11 (HLSL), OpenGL (GLSL), and macOS Metal (MSL).
 */
@@ -129,8 +130,19 @@ float4 PSSharpenRCAS(FragData f_in) : TARGET
 	float3 lobe_rgb = max(-hit_min, hit_max);
 	float lobe = clamp(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), -0.1875, 0.0);
 
-	/* Scale by user sharpness [0.0..1.0] */
-	float w_rcas = lobe * saturate(sharpness);
+	/* AMD FidelityFX FSR_RCAS_DENOISE: attenuate sharpening on isolated low-contrast camera noise */
+	float l_c = Luma(c.rgb);
+	float l_n = Luma(n);
+	float l_s = Luma(s);
+	float l_w = Luma(w);
+	float l_e = Luma(e);
+	float l_min = min(min(min(l_n, l_s), min(l_w, l_e)), l_c);
+	float l_max = max(max(max(l_n, l_s), max(l_w, l_e)), l_c);
+	float nz = saturate(abs(0.25 * (l_n + l_s + l_w + l_e) - l_c) / max(l_max - l_min, 0.0001));
+	float denoise_scale = 1.0 - 0.5 * nz;
+
+	/* Scale by user sharpness [0.0..1.0] with noise suppression */
+	float w_rcas = lobe * saturate(sharpness) * denoise_scale;
 	float3 sharpened = (w_rcas * (n + s + w + e) + c.rgb) / (1.0 + 4.0 * w_rcas);
 
 	return float4(saturate(sharpened), c.a);

@@ -1,5 +1,6 @@
 /*
-OBS RTX Super Resolution v2.0
+SPDX-License-Identifier: GPL-2.0-or-later
+OBS RTX Super Resolution v2.x
 Modern pure-C dynamic loader proxy for NVIDIA Maxine Video Effects SDK (NVVideoEffects.dll & NVCVImage.dll).
 
 Upgrades over v1.2 (NVVideoEffectsProxy.cpp / nvCVImageProxy.cpp):

@@ -1,5 +1,6 @@
 /*
-OBS RTX Super Resolution v2.0.1
+SPDX-License-Identifier: GPL-2.0-or-later
+OBS RTX Super Resolution v2.x
 Native Direct3D 11 Video Processor backend for:
   - NVIDIA RTX Video Super Resolution (VSR) via kNvidiaPPEInterfaceGUID
   - NVIDIA RTX Video HDR (TrueHDR) via kNvidiaTrueHDRInterfaceGUID

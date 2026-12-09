@@ -1,5 +1,6 @@
 /*
-OBS RTX & Apple Silicon Super Resolution v2.1
+SPDX-License-Identifier: GPL-2.0-or-later
+OBS RTX & Apple Silicon Super Resolution v2.x
 Apple Silicon (M1/M2/M3/M4/M5) native MetalFX Spatial Scaler backend.
 Supports both OBS Metal renderer (direct MTLTexture) and OBS OpenGL renderer
 (Zero-Copy IOSurface <-> Metal bridge).

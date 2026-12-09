@@ -1,5 +1,6 @@
 /*
-OBS RTX Super Resolution v2.0.1
+SPDX-License-Identifier: GPL-2.0-or-later
+OBS RTX Super Resolution v2.x
 Pure-C Direct3D 11 Video Processor implementation for NVIDIA RTX VSR & RTX TrueHDR,
 with internal GPU BGRA->NV12 pre-conversion and live AI pixel-diff verification.
 */

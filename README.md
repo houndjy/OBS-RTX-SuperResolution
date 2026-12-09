@@ -4,7 +4,7 @@
 > 이 저장소는 **[Ben Jolley](https://github.com/Bemjo)** 님의 **[Bemjo/OBS-RTX-SuperResolution](https://github.com/Bemjo/OBS-RTX-SuperResolution)** (v1.2, GPL-2.0)을 포크(Fork)하여 확장·현대화한 프로젝트입니다.
 >
 > **v2.x 개발 주체 (AI Development Disclosure)**  
-> v2.0~v2.1의 **치명적 버그 수정, 네이티브 D3D11 RTX VSR/TrueHDR 백엔드, GTX용 Edge-Adaptive + RCAS 셰이더, macOS Apple Silicon(M1~M5) MetalFX 백엔드, OBS 33 대응, 실시간 전/후 비교 분할선 및 GitHub Actions 멀티플랫폼 자동 빌드/릴리즈 파이프라인**은 **Google DeepMind의 Antigravity AI 에이전트**가 설계·구현·검증했습니다.
+> v2.0~v2.3의 **치명적 버그 수정, 네이티브 D3D11 RTX VSR/TrueHDR 백엔드, FSRCNNX 16ch/8ch 실시간 신경망 업스케일러, 지각적 sRGB 디테일 컨트롤·SSimSuperRes 역투영·YCbCr 피부톤 보호 마스크, GTX용 Edge-Adaptive + RCAS 셰이더, macOS Apple Silicon(M1~M5) MetalFX 백엔드, OBS 33 대응, 실시간 전/후 비교 분할선·진단 뷰 및 GitHub Actions 멀티플랫폼 자동 빌드/릴리즈 파이프라인**은 **Google DeepMind의 Antigravity AI 에이전트**가 설계·구현·검증했습니다.
 
 ---
 
@@ -15,8 +15,9 @@
 | 플랫폼 / GPU | 지원 백엔드 | 외부 SDK 필요 여부 | 특징 |
 |---|---|---|---|
 | **Windows NVIDIA RTX** (20/30/40/50) | **Maxine AI Super Resolution** (TensorRT) | Video Effects SDK (`v0.7.6+` 권장) | 상시 TensorRT AI 업스케일 (`1.33x~4x`, Weak/Strong), AI Artifact Reduction 전처리 지원 |
-| **Windows NVIDIA RTX** (20/30/40/50) | **Native D3D11 RTX VSR + TrueHDR** | **불필요** (드라이버 내장) | 임의 해상도(1080p/1440p/4K/커스텀), 실시간 AI SDR→HDR10(PQ), 내부 `BGRA→NV12` 변환 및 AI 활성 여부 자동 검증 |
-| **Windows NVIDIA GTX** (10/16) & 범용 | **Edge-Adaptive + RCAS 셰이더** | **불필요** | Tensor Core 없이 GTX 10/16 시리즈에서도 60fps 초고속 동작, 경계 방향 적응형 업샘플링 + 안티 링잉 샤프닝 |
+| **Windows NVIDIA RTX** (20/30/40/50) | **Native D3D11 RTX VSR + TrueHDR** | **불필요** (드라이버 내장) | 임의 해상도(1080p/1440p/4K/커스텀), SDR 4:4:4 BGRA 직결, 실시간 AI SDR→HDR10(PQ), AI 활성 여부 자동 검증 |
+| **Windows & macOS 공용** (RTX / GTX / Apple M) | **FSRCNNX 실사 신경망 16ch / 8ch (CNN)** | **불필요** | `igv/FSRCNN-TensorFlow` 사전학습 16ch(3080·4070 Ti 고화질) / 8ch(3050 경량) CNN + 노이즈 억제 RCAS + 지각적 sRGB 디테일 컨트롤(코어링·원본 3×3 오버슈트 리미터·YCbCr 피부톤 보호) + SSimSuperRes 역투영 |
+| **Windows NVIDIA GTX** (10/16) & 범용 | **Edge-Adaptive + RCAS 셰이더** | **불필요** | Tensor Core 없이 GTX 10/16 시리즈에서도 60fps 초고속 동작, 경계 방향 적응형 업샘플링 + 노이즈 억제 RCAS 샤프닝 |
 | **macOS Apple Silicon** (M1~M5) | **Apple MetalFX (`MTLFXSpatialScaler`)** | **불필요** (macOS 13+ 기본 내장) | 통합 메모리(UMA) 기반 초저지연 공간 업스케일, OBS Metal 렌더러 직접 지원 + OpenGL 렌더러 `IOSurface` Zero-Copy 브리지 |
 
 ### 원본(Bemjo v1.2) 대비 주요 개선 및 버그 수정
@@ -56,6 +57,8 @@
 
 ## 라이선스 및 출처 (License & Credits)
 
-* **License**: GNU General Public License v2.0 ([LICENSE](LICENSE))
-* **Original Upstream Author**: Ben Jolley — [Bemjo/OBS-RTX-SuperResolution](https://github.com/Bemjo/OBS-RTX-SuperResolution)
-* **v2.x Architecture, Modernization, Cross-Platform Backends (D3D11 VSR/TrueHDR, GTX Shader, Apple Silicon MetalFX) & CI/CD**: Created by **Antigravity (Google DeepMind AI Assistant)**
+* **License**: GNU General Public License v2.0 or later / v3.0 compatible ([LICENSE](LICENSE), 상세 감사: [docs/licensing.md](docs/licensing.md))
+* **Original Upstream Author**: Ben Jolley — [Bemjo/OBS-RTX-SuperResolution](https://github.com/Bemjo/OBS-RTX-SuperResolution) (GPL-2.0)
+* **FSRCNNX Pretrained Neural Weights (`FSRCNNX_x2_8-0-4-1`, `FSRCNNX_x2_16-0-4-1`)**: Copyright © 2017-2021 igv — [igv/FSRCNN-TensorFlow](https://github.com/igv/FSRCNN-TensorFlow) (LGPL-3.0-or-later)
+* **NVIDIA Maxine Video Effects SDK**: Not bundled or redistributed; dynamically loaded at runtime only when installed separately by the user via NVIDIA's official redistributable
+* **v2.x Architecture, Modernization, Cross-Platform Backends (D3D11 VSR/TrueHDR, FSRCNNX CNN, GTX Shader, Apple Silicon MetalFX) & CI/CD**: Created by **Antigravity (Google DeepMind AI Assistant)**

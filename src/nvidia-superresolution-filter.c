@@ -70,8 +70,20 @@ static inline bool rtx_atomic_get(rtx_atomic_flag_t *flag)
 
 #define S_TYPE            "type"
 #define S_ENABLE_TRUEHDR  "truehdr"
-#define S_PRESERVE_ALPHA  "preserve_alpha"
-#define S_COMPARE_SPLIT   "compare_split"
+#define S_PRESERVE_ALPHA   "preserve_alpha"
+#define S_DETAIL_CONTROL    "detail_control"
+#define S_DETAIL_BLEND      "detail_blend"
+#define S_DETAIL_CORE       "detail_core"
+#define S_OVERSHOOT_LIMIT   "overshoot_limit"
+#define S_BACKPROJ_STRENGTH "backproj_strength"
+#define S_SKIN_PROTECT      "skin_protect"
+#define S_CHROMA_BICUBIC    "chroma_bicubic"
+#define S_COMPARE_SPLIT     "compare_split"
+#define S_DIAG_MODE         "diag_mode"
+#define S_DIAG_OFF          0
+#define S_DIAG_DIFF5        1
+#define S_DIAG_OVERSHOOT    2
+#define S_DIAG_SKIN_MASK    3
 #define S_ENABLE_AR       "ar"
 #define S_MODE_AR         "ar_mode"
 #define S_MODE_SR         "sr_mode"
@@ -104,14 +116,36 @@ static inline bool rtx_atomic_get(rtx_atomic_flag_t *flag)
 #define TEXT_FILTER_SR           MT_("SuperResolution.Filter.SuperRes")
 #define TEXT_FILTER_UP           MT_("SuperResolution.Filter.Upscaling")
 #define TEXT_FILTER_NIS          MT_("SuperResolution.Filter.NISShader")
+#define TEXT_FILTER_FSRCNNX      MT_("SuperResolution.Filter.FSRCNNX")
+#define TEXT_FILTER_FSRCNNX16    MT_("SuperResolution.Filter.FSRCNNX16")
 #define TEXT_FILTER_METALFX      MT_("SuperResolution.Filter.MetalFX")
 #define TEXT_FILTER_DESC         MT_("SuperResolution.Filter.Desc")
 #define TEXT_TRUEHDR             MT_("SuperResolution.TrueHDR")
 #define TEXT_TRUEHDR_DESC        MT_("SuperResolution.TrueHDR.Desc")
 #define TEXT_PRESERVE_ALPHA      MT_("SuperResolution.PreserveAlpha")
 #define TEXT_PRESERVE_ALPHA_DESC MT_("SuperResolution.PreserveAlpha.Desc")
-#define TEXT_COMPARE_SPLIT       MT_("SuperResolution.CompareSplit")
-#define TEXT_COMPARE_SPLIT_DESC  MT_("SuperResolution.CompareSplit.Desc")
+#define TEXT_DETAIL_CONTROL      MT_("SuperResolution.DetailControl")
+#define TEXT_DETAIL_CONTROL_DESC MT_("SuperResolution.DetailControl.Desc")
+#define TEXT_DETAIL_BLEND        MT_("SuperResolution.DetailBlend")
+#define TEXT_DETAIL_BLEND_DESC   MT_("SuperResolution.DetailBlend.Desc")
+#define TEXT_DETAIL_CORE         MT_("SuperResolution.DetailCore")
+#define TEXT_DETAIL_CORE_DESC    MT_("SuperResolution.DetailCore.Desc")
+#define TEXT_OVERSHOOT_LIMIT      MT_("SuperResolution.OvershootLimit")
+#define TEXT_OVERSHOOT_LIMIT_DESC MT_("SuperResolution.OvershootLimit.Desc")
+#define TEXT_BACKPROJ             MT_("SuperResolution.BackProj")
+#define TEXT_BACKPROJ_DESC        MT_("SuperResolution.BackProj.Desc")
+#define TEXT_SKIN_PROTECT         MT_("SuperResolution.SkinProtect")
+#define TEXT_SKIN_PROTECT_DESC    MT_("SuperResolution.SkinProtect.Desc")
+#define TEXT_CHROMA_BICUBIC       MT_("SuperResolution.ChromaBicubic")
+#define TEXT_CHROMA_BICUBIC_DESC  MT_("SuperResolution.ChromaBicubic.Desc")
+#define TEXT_COMPARE_SPLIT        MT_("SuperResolution.CompareSplit")
+#define TEXT_COMPARE_SPLIT_DESC   MT_("SuperResolution.CompareSplit.Desc")
+#define TEXT_DIAG_MODE            MT_("SuperResolution.DiagMode")
+#define TEXT_DIAG_MODE_DESC       MT_("SuperResolution.DiagMode.Desc")
+#define TEXT_DIAG_OFF             MT_("SuperResolution.DiagMode.Off")
+#define TEXT_DIAG_DIFF5           MT_("SuperResolution.DiagMode.Diff5")
+#define TEXT_DIAG_OVERSHOOT       MT_("SuperResolution.DiagMode.Overshoot")
+#define TEXT_DIAG_SKIN_MASK       MT_("SuperResolution.DiagMode.SkinMask")
 #define TEXT_VSR_INACTIVE_WARN   MT_("SuperResolution.VSRInactiveWarn")
 #define TEXT_SR_MODE             MT_("SuperResolution.SRMode")
 #define TEXT_SR_MODE_WEAK        MT_("SuperResolution.SRMode.Weak")
@@ -190,7 +224,15 @@ struct nv_superresolution_data {
 	uint32_t custom_h;
 	bool enable_truehdr;
 	bool preserve_alpha;
+	bool detail_control;
+	float detail_blend;
+	float detail_core;
+	float overshoot_limit;
+	float backproj_strength;
+	float skin_protect;
+	bool chroma_bicubic;
 	float compare_split;
+	int diag_mode;
 	bool apply_ar;
 	int ar_mode;
 	int sr_mode;
@@ -241,11 +283,34 @@ struct nv_superresolution_data {
 	/* OBS Graphics Resources */
 	gs_effect_t *effect;
 	gs_effect_t *nis_effect;
+	gs_effect_t *fsrcnnx_effect;
+	gs_effect_t *fsrcnnx16_effect;
 
 	gs_texrender_t *render;
 	gs_texrender_t *render_unorm;
 	gs_texrender_t *nis_upscale_render;
 	gs_texrender_t *nis_sharpen_render;
+	gs_texrender_t *bp_down_render;
+	gs_texrender_t *bp_stats_render;
+	bool bp_valid;
+
+	/* FSRCNNX 8ch / 16ch FP16 CNN ping-pong feature maps + 2x/final outputs */
+	gs_texrender_t *fx_luma;
+	gs_texrender_t *fx_feat1;
+	gs_texrender_t *fx_feat2;
+	gs_texrender_t *fx_feat3;
+	gs_texrender_t *fx_feat4;
+	gs_texrender_t *fx_m1;
+	gs_texrender_t *fx_m2;
+	gs_texrender_t *fx_m3;
+	gs_texrender_t *fx_m4;
+	gs_texrender_t *fx_m5;
+	gs_texrender_t *fx_m6;
+	gs_texrender_t *fx_m7;
+	gs_texrender_t *fx_m8;
+	gs_texrender_t *fx_out2x;
+	gs_texrender_t *fx_final;
+	bool fx_used_final;
 
 	gs_texture_t *ar_texture;
 	gs_texture_t *scaled_texture; /* Used by Maxine, D3D11 VSR, and MetalFX */
@@ -253,15 +318,45 @@ struct nv_superresolution_data {
 	gs_eparam_t *image_param;
 	gs_eparam_t *upscaled_param;
 	gs_eparam_t *alpha_source_param;
+	gs_eparam_t *backproj_stats_param;
+	gs_eparam_t *src_size_param;
+	gs_eparam_t *inv_src_size_param;
 	gs_eparam_t *multiplier_param;
 	gs_eparam_t *sdr_white_param;
 	gs_eparam_t *preserve_alpha_param;
+	gs_eparam_t *detail_blend_param;
+	gs_eparam_t *detail_control_param;
+	gs_eparam_t *detail_core_param;
+	gs_eparam_t *overshoot_limit_param;
+	gs_eparam_t *backproj_strength_param;
+	gs_eparam_t *skin_protect_param;
 	gs_eparam_t *compare_split_param;
+	gs_eparam_t *diag_mode_param;
 
 	gs_eparam_t *nis_image_param;
 	gs_eparam_t *nis_inv_src_param;
 	gs_eparam_t *nis_inv_dst_param;
 	gs_eparam_t *nis_sharpness_param;
+
+	gs_eparam_t *fx_tex0_param;
+	gs_eparam_t *fx_tex1_param;
+	gs_eparam_t *fx_tex2_param;
+	gs_eparam_t *fx_src_size_param;
+	gs_eparam_t *fx_inv_src_param;
+	gs_eparam_t *fx_inv_dst_param;
+	gs_eparam_t *fx_sharpness_param;
+	gs_eparam_t *fx_chroma_bicubic_param;
+
+	gs_eparam_t *fx16_tex0_param;
+	gs_eparam_t *fx16_tex1_param;
+	gs_eparam_t *fx16_tex2_param;
+	gs_eparam_t *fx16_tex3_param;
+	gs_eparam_t *fx16_tex4_param;
+	gs_eparam_t *fx16_src_size_param;
+	gs_eparam_t *fx16_inv_src_param;
+	gs_eparam_t *fx16_inv_dst_param;
+	gs_eparam_t *fx16_sharpness_param;
+	gs_eparam_t *fx16_chroma_bicubic_param;
 };
 
 /* ---------------- Windows Maxine Helpers ---------------- */
@@ -529,6 +624,25 @@ static enum output_tex_kind decide_output_tex_kind(const struct nv_superresoluti
 	return OUT_TEX_UNORM_SRGB;
 }
 
+static void destroy_fsrcnnx_texrenders(struct nv_superresolution_data *filter)
+{
+	gs_texrender_t **rts[] = {
+		&filter->fx_luma,  &filter->fx_feat1, &filter->fx_feat2,
+		&filter->fx_feat3, &filter->fx_feat4,
+		&filter->fx_m1,    &filter->fx_m2,    &filter->fx_m3,
+		&filter->fx_m4,    &filter->fx_m5,    &filter->fx_m6,
+		&filter->fx_m7,    &filter->fx_m8,
+		&filter->fx_out2x, &filter->fx_final,
+	};
+	for (size_t i = 0; i < OBS_COUNTOF(rts); ++i) {
+		if (*rts[i]) {
+			gs_texrender_destroy(*rts[i]);
+			*rts[i] = NULL;
+		}
+	}
+	filter->fx_used_final = false;
+}
+
 static bool alloc_obs_textures(struct nv_superresolution_data *filter)
 {
 #ifdef _WIN32
@@ -566,6 +680,16 @@ static bool alloc_obs_textures(struct nv_superresolution_data *filter)
 		gs_texrender_destroy(filter->nis_sharpen_render);
 		filter->nis_sharpen_render = NULL;
 	}
+	if (filter->bp_down_render) {
+		gs_texrender_destroy(filter->bp_down_render);
+		filter->bp_down_render = NULL;
+	}
+	if (filter->bp_stats_render) {
+		gs_texrender_destroy(filter->bp_stats_render);
+		filter->bp_stats_render = NULL;
+	}
+	filter->bp_valid = false;
+	destroy_fsrcnnx_texrenders(filter);
 
 	if (filter->ar_texture) {
 		gs_texture_destroy(filter->ar_texture);
@@ -580,7 +704,10 @@ static bool alloc_obs_textures(struct nv_superresolution_data *filter)
 	destroy_d3d11_nvcv_wrapper(&filter->ar_out_img);
 	destroy_d3d11_nvcv_wrapper(&filter->dst_img);
 
-	if (filter->ar_handle && (filter->type == S_TYPE_D3D11_VSR || filter->type == S_TYPE_NIS_SHADER)) {
+	if (filter->ar_handle && (filter->type == S_TYPE_D3D11_VSR ||
+				  filter->type == S_TYPE_NIS_SHADER ||
+				  filter->type == S_TYPE_FSRCNNX ||
+				  filter->type == S_TYPE_FSRCNNX16)) {
 		uint32_t ar_flags = (filter->type == S_TYPE_D3D11_VSR) ? GS_RENDER_TARGET : 0;
 		filter->ar_texture = gs_texture_create(filter->width, filter->height, GS_RGBA_UNORM, 1, NULL, ar_flags);
 		if (!filter->ar_texture) {
@@ -602,6 +729,35 @@ static bool alloc_obs_textures(struct nv_superresolution_data *filter)
 		filter->nis_sharpen_render = gs_texrender_create(nis_fmt, GS_ZS_NONE);
 		if (!filter->nis_upscale_render || !filter->nis_sharpen_render) {
 			error("Failed to create NIS/RCAS shader texrenders");
+			rtx_atomic_set(&filter->processing_stopped, true);
+			return false;
+		}
+	} else if (filter->type == S_TYPE_FSRCNNX || filter->type == S_TYPE_FSRCNNX16) {
+		filter->fx_luma  = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+		filter->fx_feat1 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+		filter->fx_feat2 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+		filter->fx_m1    = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+		filter->fx_m2    = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+		filter->fx_m3    = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+		filter->fx_m4    = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+		filter->fx_out2x = gs_texrender_create(GS_RGBA_UNORM, GS_ZS_NONE);
+		filter->fx_final = gs_texrender_create(GS_RGBA_UNORM, GS_ZS_NONE);
+		bool ok = filter->fx_luma && filter->fx_feat1 && filter->fx_feat2 &&
+			  filter->fx_m1 && filter->fx_m2 && filter->fx_m3 && filter->fx_m4 &&
+			  filter->fx_out2x && filter->fx_final;
+		if (ok && filter->type == S_TYPE_FSRCNNX16) {
+			filter->fx_feat3 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+			filter->fx_feat4 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+			filter->fx_m5    = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+			filter->fx_m6    = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+			filter->fx_m7    = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+			filter->fx_m8    = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+			ok = filter->fx_feat3 && filter->fx_feat4 &&
+			     filter->fx_m5 && filter->fx_m6 && filter->fx_m7 && filter->fx_m8;
+		}
+		if (!ok) {
+			error("Failed to create FSRCNNX FP16 neural texrenders");
+			destroy_fsrcnnx_texrenders(filter);
 			rtx_atomic_set(&filter->processing_stopped, true);
 			return false;
 		}
@@ -1007,6 +1163,267 @@ static bool run_nis_shader_pipeline(struct nv_superresolution_data *filter)
 	return gs_texrender_get_texture(filter->nis_sharpen_render) != NULL;
 }
 
+static gs_texture_t *fsrcnnx_run_pass(struct nv_superresolution_data *filter,
+				      gs_texrender_t *dst_rt, const char *tech,
+				      uint32_t w, uint32_t h,
+				      gs_texture_t *t0, gs_texture_t *t1, gs_texture_t *t2,
+				      const struct vec2 *src_sz, const struct vec2 *inv_src,
+				      const struct vec2 *inv_dst)
+{
+	if (!dst_rt || !t0)
+		return NULL;
+	gs_texrender_reset(dst_rt);
+	if (!gs_texrender_begin(dst_rt, w, h))
+		return NULL;
+
+	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+	gs_effect_set_texture(filter->fx_tex0_param, t0);
+	if (t1)
+		gs_effect_set_texture(filter->fx_tex1_param, t1);
+	if (t2)
+		gs_effect_set_texture(filter->fx_tex2_param, t2);
+	gs_effect_set_vec2(filter->fx_src_size_param, src_sz);
+	gs_effect_set_vec2(filter->fx_inv_src_param, inv_src);
+	gs_effect_set_vec2(filter->fx_inv_dst_param, inv_dst);
+	gs_effect_set_float(filter->fx_sharpness_param, filter->strength);
+	if (filter->fx_chroma_bicubic_param)
+		gs_effect_set_float(filter->fx_chroma_bicubic_param, filter->chroma_bicubic ? 1.0f : 0.0f);
+
+	while (gs_effect_loop(filter->fsrcnnx_effect, tech)) {
+		gs_draw_sprite(t0, 0, w, h);
+	}
+	gs_texrender_end(dst_rt);
+	return gs_texrender_get_texture(dst_rt);
+}
+
+/* Cross-platform Pretrained FSRCNNX_x2_8-0-4-1 Neural CNN Upscaler + Optional RCAS */
+static bool run_fsrcnnx_pipeline(struct nv_superresolution_data *filter)
+{
+	if (!filter->fsrcnnx_effect || !filter->fx_luma || !filter->fx_out2x)
+		return false;
+
+	gs_texture_t *src_gs_tex = NULL;
+#ifdef _WIN32
+	if (filter->ar_handle && filter->ar_texture) {
+		if (!run_maxine_pipeline(filter, filter->ar_out_img))
+			return false;
+		src_gs_tex = filter->ar_texture;
+	} else
+#endif
+	{
+		src_gs_tex = gs_texrender_get_texture(filter->render_unorm);
+	}
+	if (!src_gs_tex)
+		return false;
+
+	const uint32_t iw = filter->width;
+	const uint32_t ih = filter->height;
+	const uint32_t w2 = iw * 2u;
+	const uint32_t h2 = ih * 2u;
+
+	struct vec2 src_sz, inv_src, inv_dst;
+	vec2_set(&src_sz, (float)iw, (float)ih);
+	vec2_set(&inv_src, 1.0f / (float)iw, 1.0f / (float)ih);
+	vec2_set(&inv_dst, 1.0f / (float)filter->out_width, 1.0f / (float)filter->out_height);
+
+	const bool prev_srgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(false);
+	gs_blend_state_push();
+	gs_enable_blending(false);
+
+	/* Pass 0: RGB -> BT.709 YCbCr+A */
+	gs_texture_t *luma = fsrcnnx_run_pass(filter, filter->fx_luma, "ExtractYCbCr", iw, ih,
+					      src_gs_tex, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	/* Passes 1-2: 5x5 Feature Extraction (8 channels) */
+	gs_texture_t *f1 = fsrcnnx_run_pass(filter, filter->fx_feat1, "Feature1", iw, ih,
+					    luma, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *f2 = fsrcnnx_run_pass(filter, filter->fx_feat2, "Feature2", iw, ih,
+					    luma, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	/* Passes 3-10: 4 Non-Linear Mapping Layers (3x3 Conv + PReLU, 8 channels ping-pong) */
+	gs_texture_t *m1 = fsrcnnx_run_pass(filter, filter->fx_m1, "Map1_1", iw, ih,
+					    f1, f2, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *m2 = fsrcnnx_run_pass(filter, filter->fx_m2, "Map1_2", iw, ih,
+					    f1, f2, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *m3 = fsrcnnx_run_pass(filter, filter->fx_m3, "Map2_1", iw, ih,
+					    m1, m2, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *m4 = fsrcnnx_run_pass(filter, filter->fx_m4, "Map2_2", iw, ih,
+					    m1, m2, NULL, &src_sz, &inv_src, &inv_dst);
+	m1 = fsrcnnx_run_pass(filter, filter->fx_m1, "Map3_1", iw, ih,
+			      m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	m2 = fsrcnnx_run_pass(filter, filter->fx_m2, "Map3_2", iw, ih,
+			      m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	m3 = fsrcnnx_run_pass(filter, filter->fx_m3, "Map4_1", iw, ih,
+			      m1, m2, NULL, &src_sz, &inv_src, &inv_dst);
+	m4 = fsrcnnx_run_pass(filter, filter->fx_m4, "Map4_2", iw, ih,
+			      m1, m2, NULL, &src_sz, &inv_src, &inv_dst);
+	/* Passes 11-12: Residual Skip Connections (+ Feature1 / Feature2) */
+	gs_texture_t *r1 = fsrcnnx_run_pass(filter, filter->fx_m1, "Res1", iw, ih,
+					    m3, m4, f1, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *r2 = fsrcnnx_run_pass(filter, filter->fx_m2, "Res2", iw, ih,
+					    m3, m4, f2, &src_sz, &inv_src, &inv_dst);
+	/* Pass 13: Sub-Pixel Convolution (4 packed 2x2 sub-pixels) */
+	gs_texture_t *sc = fsrcnnx_run_pass(filter, filter->fx_m3, "SubConv1", iw, ih,
+					    r1, r2, NULL, &src_sz, &inv_src, &inv_dst);
+	/* Pass 14: 2x Sub-Pixel Shuffle Aggregation + BT.709 Chroma Reconstruction */
+	gs_texture_t *out2x = fsrcnnx_run_pass(filter, filter->fx_out2x, "Aggregate2x", w2, h2,
+					       sc, luma, NULL, &src_sz, &inv_src, &inv_dst);
+
+	bool ok = (out2x != NULL);
+	filter->fx_used_final = false;
+
+	/* Pass 15 (optional): Arbitrary scale resample OR subtle post-RCAS sharpening */
+	if (ok && (filter->out_width != w2 || filter->out_height != h2 || filter->strength > 0.001f)) {
+		gs_texture_t *fin = fsrcnnx_run_pass(filter, filter->fx_final, "ResampleRCAS",
+						     filter->out_width, filter->out_height,
+						     out2x, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+		ok = (fin != NULL);
+		filter->fx_used_final = ok;
+	}
+
+	gs_enable_blending(true);
+	gs_blend_state_pop();
+	gs_enable_framebuffer_srgb(prev_srgb);
+	return ok;
+}
+
+static gs_texture_t *fsrcnnx16_run_pass(struct nv_superresolution_data *filter,
+					gs_texrender_t *dst_rt, const char *tech,
+					uint32_t w, uint32_t h,
+					gs_texture_t *t0, gs_texture_t *t1,
+					gs_texture_t *t2, gs_texture_t *t3, gs_texture_t *t4,
+					const struct vec2 *src_sz, const struct vec2 *inv_src,
+					const struct vec2 *inv_dst)
+{
+	if (!dst_rt || !t0)
+		return NULL;
+	gs_texrender_reset(dst_rt);
+	if (!gs_texrender_begin(dst_rt, w, h))
+		return NULL;
+
+	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+	gs_effect_set_texture(filter->fx16_tex0_param, t0);
+	if (t1)
+		gs_effect_set_texture(filter->fx16_tex1_param, t1);
+	if (t2)
+		gs_effect_set_texture(filter->fx16_tex2_param, t2);
+	if (t3)
+		gs_effect_set_texture(filter->fx16_tex3_param, t3);
+	if (t4)
+		gs_effect_set_texture(filter->fx16_tex4_param, t4);
+	gs_effect_set_vec2(filter->fx16_src_size_param, src_sz);
+	gs_effect_set_vec2(filter->fx16_inv_src_param, inv_src);
+	gs_effect_set_vec2(filter->fx16_inv_dst_param, inv_dst);
+	gs_effect_set_float(filter->fx16_sharpness_param, filter->strength);
+	if (filter->fx16_chroma_bicubic_param)
+		gs_effect_set_float(filter->fx16_chroma_bicubic_param, filter->chroma_bicubic ? 1.0f : 0.0f);
+
+	while (gs_effect_loop(filter->fsrcnnx16_effect, tech)) {
+		gs_draw_sprite(t0, 0, w, h);
+	}
+	gs_texrender_end(dst_rt);
+	return gs_texrender_get_texture(dst_rt);
+}
+
+/* Cross-platform Pretrained FSRCNNX_x2_16-0-4-1 (16-Channel High-Quality CNN) + Optional RCAS */
+static bool run_fsrcnnx16_pipeline(struct nv_superresolution_data *filter)
+{
+	if (!filter->fsrcnnx16_effect || !filter->fx_luma || !filter->fx_feat4 ||
+	    !filter->fx_m8 || !filter->fx_out2x)
+		return false;
+
+	gs_texture_t *src_gs_tex = NULL;
+#ifdef _WIN32
+	if (filter->ar_handle && filter->ar_texture) {
+		if (!run_maxine_pipeline(filter, filter->ar_out_img))
+			return false;
+		src_gs_tex = filter->ar_texture;
+	} else
+#endif
+	{
+		src_gs_tex = gs_texrender_get_texture(filter->render_unorm);
+	}
+	if (!src_gs_tex)
+		return false;
+
+	const uint32_t iw = filter->width;
+	const uint32_t ih = filter->height;
+	const uint32_t w2 = iw * 2u;
+	const uint32_t h2 = ih * 2u;
+
+	struct vec2 src_sz, inv_src, inv_dst;
+	vec2_set(&src_sz, (float)iw, (float)ih);
+	vec2_set(&inv_src, 1.0f / (float)iw, 1.0f / (float)ih);
+	vec2_set(&inv_dst, 1.0f / (float)filter->out_width, 1.0f / (float)filter->out_height);
+
+	const bool prev_srgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(false);
+	gs_blend_state_push();
+	gs_enable_blending(false);
+
+	/* Pass 0: RGB -> BT.709 YCbCr+A */
+	gs_texture_t *luma = fsrcnnx16_run_pass(filter, filter->fx_luma, "ExtractYCbCr", iw, ih,
+						src_gs_tex, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	/* Passes 1-4: 5x5 Feature Extraction (16 channels = 4x RGBA16F) */
+	gs_texture_t *f1 = fsrcnnx16_run_pass(filter, filter->fx_feat1, "Feature1", iw, ih,
+					      luma, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *f2 = fsrcnnx16_run_pass(filter, filter->fx_feat2, "Feature2", iw, ih,
+					      luma, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *f3 = fsrcnnx16_run_pass(filter, filter->fx_feat3, "Feature3", iw, ih,
+					      luma, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *f4 = fsrcnnx16_run_pass(filter, filter->fx_feat4, "Feature4", iw, ih,
+					      luma, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	/* Passes 5-20: 4 Non-Linear Mapping Layers (3x3 Conv + PReLU, 16 channels ping-pong) */
+	gs_texture_t *m1 = fsrcnnx16_run_pass(filter, filter->fx_m1, "Map1_1", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *m2 = fsrcnnx16_run_pass(filter, filter->fx_m2, "Map1_2", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *m3 = fsrcnnx16_run_pass(filter, filter->fx_m3, "Map1_3", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *m4 = fsrcnnx16_run_pass(filter, filter->fx_m4, "Map1_4", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
+
+	gs_texture_t *m5 = fsrcnnx16_run_pass(filter, filter->fx_m5, "Map2_1", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *m6 = fsrcnnx16_run_pass(filter, filter->fx_m6, "Map2_2", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *m7 = fsrcnnx16_run_pass(filter, filter->fx_m7, "Map2_3", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *m8 = fsrcnnx16_run_pass(filter, filter->fx_m8, "Map2_4", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+
+	m1 = fsrcnnx16_run_pass(filter, filter->fx_m1, "Map3_1", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
+	m2 = fsrcnnx16_run_pass(filter, filter->fx_m2, "Map3_2", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
+	m3 = fsrcnnx16_run_pass(filter, filter->fx_m3, "Map3_3", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
+	m4 = fsrcnnx16_run_pass(filter, filter->fx_m4, "Map3_4", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
+
+	m5 = fsrcnnx16_run_pass(filter, filter->fx_m5, "Map4_1", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	m6 = fsrcnnx16_run_pass(filter, filter->fx_m6, "Map4_2", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	m7 = fsrcnnx16_run_pass(filter, filter->fx_m7, "Map4_3", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	m8 = fsrcnnx16_run_pass(filter, filter->fx_m8, "Map4_4", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+
+	/* Passes 21-24: Residual Skip Connections (+ Feature1..4) */
+	gs_texture_t *r1 = fsrcnnx16_run_pass(filter, filter->fx_m1, "Res1", iw, ih, m5, m6, m7, m8, f1, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *r2 = fsrcnnx16_run_pass(filter, filter->fx_m2, "Res2", iw, ih, m5, m6, m7, m8, f2, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *r3 = fsrcnnx16_run_pass(filter, filter->fx_m3, "Res3", iw, ih, m5, m6, m7, m8, f3, &src_sz, &inv_src, &inv_dst);
+	gs_texture_t *r4 = fsrcnnx16_run_pass(filter, filter->fx_m4, "Res4", iw, ih, m5, m6, m7, m8, f4, &src_sz, &inv_src, &inv_dst);
+
+	/* Pass 25: Sub-Pixel Convolution (4 packed 2x2 sub-pixels) */
+	gs_texture_t *sc = fsrcnnx16_run_pass(filter, filter->fx_m5, "SubConv1", iw, ih, r1, r2, r3, r4, NULL, &src_sz, &inv_src, &inv_dst);
+
+	/* Pass 26: 2x Sub-Pixel Shuffle Aggregation + BT.709 Chroma Reconstruction */
+	gs_texture_t *out2x = fsrcnnx16_run_pass(filter, filter->fx_out2x, "Aggregate2x", w2, h2,
+						 sc, luma, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+
+	bool ok = (out2x != NULL);
+	filter->fx_used_final = false;
+
+	/* Pass 27 (optional): Arbitrary scale resample OR subtle post-RCAS sharpening */
+	if (ok && (filter->out_width != w2 || filter->out_height != h2 || filter->strength > 0.001f)) {
+		gs_texture_t *fin = fsrcnnx16_run_pass(filter, filter->fx_final, "ResampleRCAS",
+						       filter->out_width, filter->out_height,
+						       out2x, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+		ok = (fin != NULL);
+		filter->fx_used_final = ok;
+	}
+
+	gs_enable_blending(true);
+	gs_blend_state_pop();
+	gs_enable_framebuffer_srgb(prev_srgb);
+	return ok;
+}
+
 /* ---------------- Rendering & Color Space Drawing ---------------- */
 
 static const char *select_draw_technique(struct nv_superresolution_data *filter,
@@ -1054,11 +1471,81 @@ static const char *select_draw_technique(struct nv_superresolution_data *filter,
 	return "Draw";
 }
 
+static gs_texture_t *get_active_upscaled_texture(const struct nv_superresolution_data *filter)
+{
+	if (filter->type == S_TYPE_NIS_SHADER && filter->nis_sharpen_render)
+		return gs_texrender_get_texture(filter->nis_sharpen_render);
+	if (filter->type == S_TYPE_FSRCNNX || filter->type == S_TYPE_FSRCNNX16) {
+		gs_texrender_t *fx_rt = filter->fx_used_final ? filter->fx_final : filter->fx_out2x;
+		return fx_rt ? gs_texrender_get_texture(fx_rt) : NULL;
+	}
+	return filter->scaled_texture;
+}
+
+/* Runs SSimSuperRes-style 2-pass low-res structural back-projection stats (W_in x H_in) */
+static void run_backproj_passes(struct nv_superresolution_data *filter)
+{
+	filter->bp_valid = false;
+	if (!filter->effect || filter->backproj_strength <= 0.001f ||
+	    filter->out_tex_kind != OUT_TEX_UNORM_SRGB ||
+	    filter->width == 0 || filter->height == 0)
+		return;
+
+	gs_texture_t *orig_unorm = filter->render_unorm ? gs_texrender_get_texture(filter->render_unorm) : NULL;
+	gs_texture_t *up_tex = get_active_upscaled_texture(filter);
+	if (!orig_unorm || !up_tex)
+		return;
+
+	if (!filter->bp_down_render)
+		filter->bp_down_render = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+	if (!filter->bp_stats_render)
+		filter->bp_stats_render = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+	if (!filter->bp_down_render || !filter->bp_stats_render)
+		return;
+
+	struct vec2 inv_src;
+	vec2_set(&inv_src, 1.0f / (float)filter->width, 1.0f / (float)filter->height);
+
+	const bool prev_srgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(false);
+	gs_blend_state_push();
+	gs_enable_blending(false);
+
+	/* Pass 1: Area-consistent HR luma downscale + original LR luma */
+	gs_texrender_reset(filter->bp_down_render);
+	if (gs_texrender_begin(filter->bp_down_render, filter->width, filter->height)) {
+		gs_ortho(0.0f, (float)filter->width, 0.0f, (float)filter->height, -100.0f, 100.0f);
+		gs_effect_set_texture(filter->image_param, orig_unorm);
+		gs_effect_set_texture(filter->upscaled_param, up_tex);
+		gs_effect_set_vec2(filter->inv_src_size_param, &inv_src);
+		while (gs_effect_loop(filter->effect, "BackProjDown")) {
+			gs_draw_sprite(orig_unorm, 0, filter->width, filter->height);
+		}
+		gs_texrender_end(filter->bp_down_render);
+	}
+
+	/* Pass 2: 3x3 Gaussian SSIM mean/variance consistency solver */
+	gs_texture_t *down_tex = gs_texrender_get_texture(filter->bp_down_render);
+	gs_texrender_reset(filter->bp_stats_render);
+	if (down_tex && gs_texrender_begin(filter->bp_stats_render, filter->width, filter->height)) {
+		gs_ortho(0.0f, (float)filter->width, 0.0f, (float)filter->height, -100.0f, 100.0f);
+		gs_effect_set_texture(filter->image_param, down_tex);
+		gs_effect_set_vec2(filter->inv_src_size_param, &inv_src);
+		while (gs_effect_loop(filter->effect, "BackProjStats")) {
+			gs_draw_sprite(down_tex, 0, filter->width, filter->height);
+		}
+		gs_texrender_end(filter->bp_stats_render);
+		filter->bp_valid = (gs_texrender_get_texture(filter->bp_stats_render) != NULL);
+	}
+
+	gs_enable_blending(true);
+	gs_blend_state_pop();
+	gs_enable_framebuffer_srgb(prev_srgb);
+}
+
 static bool draw_superresolution(struct nv_superresolution_data *filter)
 {
-	gs_texture_t *final_tex = (filter->type == S_TYPE_NIS_SHADER && filter->nis_sharpen_render)
-					  ? gs_texrender_get_texture(filter->nis_sharpen_render)
-					  : filter->scaled_texture;
+	gs_texture_t *final_tex = get_active_upscaled_texture(filter);
 	if (!final_tex || !filter->render || !filter->effect)
 		return false;
 
@@ -1083,10 +1570,33 @@ static bool draw_superresolution(struct nv_superresolution_data *filter)
 	} else {
 		gs_effect_set_texture(filter->alpha_source_param, orig_tex);
 	}
+	struct vec2 s_sz, inv_s;
+	vec2_set(&s_sz, (float)filter->width, (float)filter->height);
+	vec2_set(&inv_s, 1.0f / (float)(filter->width ? filter->width : 1u),
+		 1.0f / (float)(filter->height ? filter->height : 1u));
+	gs_effect_set_vec2(filter->src_size_param, &s_sz);
+	gs_effect_set_vec2(filter->inv_src_size_param, &inv_s);
 	gs_effect_set_float(filter->multiplier_param, multiplier);
 	gs_effect_set_float(filter->sdr_white_param, obs_get_video_sdr_white_level());
 	gs_effect_set_float(filter->preserve_alpha_param, filter->preserve_alpha ? 1.0f : 0.0f);
+	gs_effect_set_float(filter->detail_blend_param, filter->detail_blend);
+	gs_effect_set_float(filter->detail_control_param, filter->detail_control ? 1.0f : 0.0f);
+	gs_effect_set_float(filter->detail_core_param, filter->detail_core);
+	gs_effect_set_float(filter->overshoot_limit_param, filter->overshoot_limit);
+	gs_texture_t *bp_tex = (filter->bp_valid && filter->bp_stats_render)
+				       ? gs_texrender_get_texture(filter->bp_stats_render)
+				       : NULL;
+	if (filter->backproj_stats_param && bp_tex)
+		gs_effect_set_texture(filter->backproj_stats_param, bp_tex);
+	if (filter->backproj_strength_param)
+		gs_effect_set_float(filter->backproj_strength_param,
+				    (bp_tex && filter->out_tex_kind == OUT_TEX_UNORM_SRGB)
+					    ? filter->backproj_strength
+					    : 0.0f);
+	if (filter->skin_protect_param)
+		gs_effect_set_float(filter->skin_protect_param, filter->skin_protect);
 	gs_effect_set_float(filter->compare_split_param, filter->compare_split);
+	gs_effect_set_float(filter->diag_mode_param, (float)filter->diag_mode);
 
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
@@ -1270,6 +1780,16 @@ static void nv_superres_filter_actual_destroy(void *data)
 		gs_texrender_destroy(filter->nis_sharpen_render);
 		filter->nis_sharpen_render = NULL;
 	}
+	if (filter->bp_down_render) {
+		gs_texrender_destroy(filter->bp_down_render);
+		filter->bp_down_render = NULL;
+	}
+	if (filter->bp_stats_render) {
+		gs_texrender_destroy(filter->bp_stats_render);
+		filter->bp_stats_render = NULL;
+	}
+	filter->bp_valid = false;
+	destroy_fsrcnnx_texrenders(filter);
 	if (filter->render) {
 		gs_texrender_destroy(filter->render);
 		filter->render = NULL;
@@ -1277,6 +1797,14 @@ static void nv_superres_filter_actual_destroy(void *data)
 	if (filter->render_unorm) {
 		gs_texrender_destroy(filter->render_unorm);
 		filter->render_unorm = NULL;
+	}
+	if (filter->fsrcnnx16_effect) {
+		gs_effect_destroy(filter->fsrcnnx16_effect);
+		filter->fsrcnnx16_effect = NULL;
+	}
+	if (filter->fsrcnnx_effect) {
+		gs_effect_destroy(filter->fsrcnnx_effect);
+		filter->fsrcnnx_effect = NULL;
 	}
 	if (filter->nis_effect) {
 		gs_effect_destroy(filter->nis_effect);
@@ -1311,7 +1839,15 @@ static void nv_superres_filter_update(void *data, obs_data_t *settings)
 	uint32_t custom_h = (uint32_t)obs_data_get_int(settings, S_CUSTOM_HEIGHT);
 	bool enable_truehdr = obs_data_get_bool(settings, S_ENABLE_TRUEHDR);
 	bool preserve_alpha = obs_data_get_bool(settings, S_PRESERVE_ALPHA);
+	bool detail_control = obs_data_get_bool(settings, S_DETAIL_CONTROL);
+	float detail_blend = (float)obs_data_get_double(settings, S_DETAIL_BLEND) / 100.0f;
+	float detail_core = (float)obs_data_get_double(settings, S_DETAIL_CORE);
+	float overshoot_limit = (float)obs_data_get_double(settings, S_OVERSHOOT_LIMIT);
+	float backproj_strength = (float)obs_data_get_double(settings, S_BACKPROJ_STRENGTH) / 100.0f;
+	float skin_protect = (float)obs_data_get_double(settings, S_SKIN_PROTECT) / 100.0f;
+	bool chroma_bicubic = obs_data_get_bool(settings, S_CHROMA_BICUBIC);
 	float compare_split = (float)obs_data_get_double(settings, S_COMPARE_SPLIT) / 100.0f;
+	int diag_mode = (int)obs_data_get_int(settings, S_DIAG_MODE);
 	bool apply_ar = g_nvvfx_supports_ar && obs_data_get_bool(settings, S_ENABLE_AR);
 	int ar_mode = (int)obs_data_get_int(settings, S_MODE_AR);
 	int sr_mode = (int)obs_data_get_int(settings, S_MODE_SR);
@@ -1345,7 +1881,15 @@ static void nv_superres_filter_update(void *data, obs_data_t *settings)
 	}
 
 	filter->preserve_alpha = preserve_alpha;
+	filter->detail_control = detail_control;
+	filter->detail_blend = (detail_blend < 0.0f) ? 0.0f : (detail_blend > 1.0f ? 1.0f : detail_blend);
+	filter->detail_core = (detail_core < 0.0f) ? 0.0f : (detail_core > 0.1f ? 0.1f : detail_core);
+	filter->overshoot_limit = (overshoot_limit < 0.0f) ? 0.0f : (overshoot_limit > 0.25f ? 0.25f : overshoot_limit);
+	filter->backproj_strength = (backproj_strength < 0.0f) ? 0.0f : (backproj_strength > 1.0f ? 1.0f : backproj_strength);
+	filter->skin_protect = (skin_protect < 0.0f) ? 0.0f : (skin_protect > 1.0f ? 1.0f : skin_protect);
+	filter->chroma_bicubic = chroma_bicubic;
 	filter->compare_split = (compare_split < 0.0f) ? 0.0f : (compare_split > 1.0f ? 1.0f : compare_split);
+	filter->diag_mode = (diag_mode < 0 || diag_mode > S_DIAG_SKIN_MASK) ? S_DIAG_OFF : diag_mode;
 	filter->got_new_frame = true;
 
 	if (filter->sr_mode != sr_mode) {
@@ -1402,7 +1946,15 @@ static void *nv_superres_filter_create(obs_data_t *settings, obs_source_t *conte
 	filter->ar_mode = S_MODE_DEFAULT;
 	filter->strength = S_STRENGTH_DEFAULT;
 	filter->preserve_alpha = true;
+	filter->detail_control = false;
+	filter->detail_blend = 1.00f;
+	filter->detail_core = 0.006f;
+	filter->overshoot_limit = 0.02f;
+	filter->backproj_strength = 0.0f;
+	filter->skin_protect = 0.0f;
+	filter->chroma_bicubic = false;
 	filter->compare_split = 0.0f;
+	filter->diag_mode = S_DIAG_OFF;
 	filter->show_size_error = true;
 	filter->custom_w = 1920;
 	filter->custom_h = 1080;
@@ -1410,22 +1962,40 @@ static void *nv_superres_filter_create(obs_data_t *settings, obs_source_t *conte
 
 	char *effect_path = obs_module_file("rtx_superresolution.effect");
 	char *nis_path = obs_module_file("nis_upscale.effect");
+	char *fx_path = obs_module_file("fsrcnnx_upscale.effect");
+	char *fx16_path = obs_module_file("fsrcnnx16_upscale.effect");
 	char *load_err = NULL;
 	char *nis_err = NULL;
+	char *fx_err = NULL;
+	char *fx16_err = NULL;
 
 	obs_enter_graphics();
 	filter->effect = gs_effect_create_from_file(effect_path, &load_err);
 	if (nis_path)
 		filter->nis_effect = gs_effect_create_from_file(nis_path, &nis_err);
+	if (fx_path)
+		filter->fsrcnnx_effect = gs_effect_create_from_file(fx_path, &fx_err);
+	if (fx16_path)
+		filter->fsrcnnx16_effect = gs_effect_create_from_file(fx16_path, &fx16_err);
 
 	if (filter->effect) {
 		filter->image_param = gs_effect_get_param_by_name(filter->effect, "image");
 		filter->upscaled_param = gs_effect_get_param_by_name(filter->effect, "image_upscaled");
 		filter->alpha_source_param = gs_effect_get_param_by_name(filter->effect, "alpha_source");
+		filter->backproj_stats_param = gs_effect_get_param_by_name(filter->effect, "backproj_stats");
+		filter->src_size_param = gs_effect_get_param_by_name(filter->effect, "src_size");
+		filter->inv_src_size_param = gs_effect_get_param_by_name(filter->effect, "inv_src_size");
 		filter->multiplier_param = gs_effect_get_param_by_name(filter->effect, "multiplier");
 		filter->sdr_white_param = gs_effect_get_param_by_name(filter->effect, "sdr_white_nits");
 		filter->preserve_alpha_param = gs_effect_get_param_by_name(filter->effect, "preserve_alpha");
+		filter->detail_blend_param = gs_effect_get_param_by_name(filter->effect, "detail_blend");
+		filter->detail_control_param = gs_effect_get_param_by_name(filter->effect, "detail_control");
+		filter->detail_core_param = gs_effect_get_param_by_name(filter->effect, "detail_core");
+		filter->overshoot_limit_param = gs_effect_get_param_by_name(filter->effect, "overshoot_limit");
+		filter->backproj_strength_param = gs_effect_get_param_by_name(filter->effect, "backproj_strength");
+		filter->skin_protect_param = gs_effect_get_param_by_name(filter->effect, "skin_protect");
 		filter->compare_split_param = gs_effect_get_param_by_name(filter->effect, "compare_split");
+		filter->diag_mode_param = gs_effect_get_param_by_name(filter->effect, "diag_mode");
 	}
 	if (filter->nis_effect) {
 		filter->nis_image_param = gs_effect_get_param_by_name(filter->nis_effect, "image");
@@ -1433,23 +2003,60 @@ static void *nv_superres_filter_create(obs_data_t *settings, obs_source_t *conte
 		filter->nis_inv_dst_param = gs_effect_get_param_by_name(filter->nis_effect, "inv_dst_size");
 		filter->nis_sharpness_param = gs_effect_get_param_by_name(filter->nis_effect, "sharpness");
 	}
+	if (filter->fsrcnnx_effect) {
+		filter->fx_tex0_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "tex0");
+		filter->fx_tex1_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "tex1");
+		filter->fx_tex2_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "tex2");
+		filter->fx_src_size_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "src_size");
+		filter->fx_inv_src_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "inv_src_size");
+		filter->fx_inv_dst_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "inv_dst_size");
+		filter->fx_sharpness_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "sharpness");
+		filter->fx_chroma_bicubic_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "chroma_bicubic");
+	}
+	if (filter->fsrcnnx16_effect) {
+		filter->fx16_tex0_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex0");
+		filter->fx16_tex1_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex1");
+		filter->fx16_tex2_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex2");
+		filter->fx16_tex3_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex3");
+		filter->fx16_tex4_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex4");
+		filter->fx16_src_size_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "src_size");
+		filter->fx16_inv_src_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "inv_src_size");
+		filter->fx16_inv_dst_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "inv_dst_size");
+		filter->fx16_sharpness_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "sharpness");
+		filter->fx16_chroma_bicubic_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "chroma_bicubic");
+	}
 	obs_leave_graphics();
 
 	bfree(effect_path);
 	bfree(nis_path);
+	bfree(fx_path);
+	bfree(fx16_path);
 
 	if (nis_err) {
 		warn("Failed to load nis_upscale.effect: %s", nis_err);
 		bfree(nis_err);
+	}
+	if (fx_err) {
+		warn("Failed to load fsrcnnx_upscale.effect: %s", fx_err);
+		bfree(fx_err);
+	}
+	if (fx16_err) {
+		warn("Failed to load fsrcnnx16_upscale.effect: %s", fx16_err);
+		bfree(fx16_err);
 	}
 
 	if (!filter->effect) {
 		error("Failed to load rtx_superresolution.effect: %s", load_err ? load_err : "unknown");
 		if (load_err)
 			bfree(load_err);
-		if (filter->nis_effect) {
+		if (filter->nis_effect || filter->fsrcnnx_effect || filter->fsrcnnx16_effect) {
 			obs_enter_graphics();
-			gs_effect_destroy(filter->nis_effect);
+			if (filter->nis_effect)
+				gs_effect_destroy(filter->nis_effect);
+			if (filter->fsrcnnx_effect)
+				gs_effect_destroy(filter->fsrcnnx_effect);
+			if (filter->fsrcnnx16_effect)
+				gs_effect_destroy(filter->fsrcnnx16_effect);
 			obs_leave_graphics();
 		}
 		bfree(filter);
@@ -1559,6 +2166,8 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 	}
 
 	if (filter->processed_frame && filter->has_valid_output) {
+		if (filter->backproj_strength > 0.001f && !filter->bp_valid)
+			run_backproj_passes(filter);
 		draw_superresolution(filter);
 		return;
 	}
@@ -1630,6 +2239,10 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 			filter->got_new_frame = false;
 			if (filter->type == S_TYPE_NIS_SHADER) {
 				ok = run_nis_shader_pipeline(filter);
+			} else if (filter->type == S_TYPE_FSRCNNX) {
+				ok = run_fsrcnnx_pipeline(filter);
+			} else if (filter->type == S_TYPE_FSRCNNX16) {
+				ok = run_fsrcnnx16_pipeline(filter);
 			}
 #ifdef _WIN32
 			else if (filter->type == S_TYPE_D3D11_VSR) {
@@ -1650,6 +2263,9 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 		}
 
 		if (ok && filter->has_valid_output) {
+			filter->bp_valid = false;
+			if (filter->backproj_strength > 0.001f)
+				run_backproj_passes(filter);
 			filter->processed_frame = true;
 			draw_superresolution(filter);
 		} else {
@@ -1752,6 +2368,7 @@ static bool on_ui_settings_modified(obs_properties_t *ppts, obs_property_t *p, o
 	int type = (int)obs_data_get_int(settings, S_TYPE);
 	int scale = (int)obs_data_get_int(settings, S_SCALE);
 	bool ar_on = obs_data_get_bool(settings, S_ENABLE_AR);
+	bool dc_on = obs_data_get_bool(settings, S_DETAIL_CONTROL);
 
 	bool is_flex = rtx_backend_supports_arbitrary_scale(type);
 	bool is_custom = is_flex && (scale == S_SCALE_CUSTOM);
@@ -1763,6 +2380,10 @@ static bool on_ui_settings_modified(obs_properties_t *ppts, obs_property_t *p, o
 	obs_property_t *p_sr_mode = obs_properties_get(ppts, S_MODE_SR);
 	obs_property_t *p_str = obs_properties_get(ppts, S_STRENGTH);
 	obs_property_t *p_ar_mode = obs_properties_get(ppts, S_MODE_AR);
+	obs_property_t *p_dcore = obs_properties_get(ppts, S_DETAIL_CORE);
+	obs_property_t *p_olim = obs_properties_get(ppts, S_OVERSHOOT_LIMIT);
+	obs_property_t *p_skin = obs_properties_get(ppts, S_SKIN_PROTECT);
+	obs_property_t *p_cbic = obs_properties_get(ppts, S_CHROMA_BICUBIC);
 
 	if (p_scale)
 		obs_property_set_visible(p_scale, type != S_TYPE_NONE);
@@ -1775,9 +2396,18 @@ static bool on_ui_settings_modified(obs_properties_t *ppts, obs_property_t *p, o
 	if (p_sr_mode)
 		obs_property_set_visible(p_sr_mode, type == S_TYPE_SR);
 	if (p_str)
-		obs_property_set_visible(p_str, type == S_TYPE_UP || type == S_TYPE_NIS_SHADER);
+		obs_property_set_visible(p_str, type == S_TYPE_UP || type == S_TYPE_NIS_SHADER ||
+							type == S_TYPE_FSRCNNX || type == S_TYPE_FSRCNNX16);
 	if (p_ar_mode)
 		obs_property_set_visible(p_ar_mode, ar_on);
+	if (p_dcore)
+		obs_property_set_visible(p_dcore, dc_on);
+	if (p_olim)
+		obs_property_set_visible(p_olim, dc_on);
+	if (p_skin)
+		obs_property_set_visible(p_skin, dc_on);
+	if (p_cbic)
+		obs_property_set_visible(p_cbic, type == S_TYPE_FSRCNNX || type == S_TYPE_FSRCNNX16);
 
 	struct nv_superresolution_data *filter =
 		(struct nv_superresolution_data *)obs_properties_get_param(ppts);
@@ -1848,6 +2478,8 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 	if (g_d3d11_vsr_supported)
 		obs_property_list_add_int(filter_type, TEXT_FILTER_D3D11_VSR, S_TYPE_D3D11_VSR);
 #endif
+	obs_property_list_add_int(filter_type, TEXT_FILTER_FSRCNNX16, S_TYPE_FSRCNNX16);
+	obs_property_list_add_int(filter_type, TEXT_FILTER_FSRCNNX, S_TYPE_FSRCNNX);
 	obs_property_list_add_int(filter_type, TEXT_FILTER_NIS, S_TYPE_NIS_SHADER);
 #ifdef __APPLE__
 	if (g_metalfx_supported)
@@ -1880,10 +2512,48 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 	obs_property_t *alpha = obs_properties_add_bool(ppts, S_PRESERVE_ALPHA, TEXT_PRESERVE_ALPHA);
 	obs_property_set_long_description(alpha, TEXT_PRESERVE_ALPHA_DESC);
 
+	obs_property_t *dc = obs_properties_add_bool(ppts, S_DETAIL_CONTROL, TEXT_DETAIL_CONTROL);
+	obs_property_set_long_description(dc, TEXT_DETAIL_CONTROL_DESC);
+	obs_property_set_modified_callback(dc, on_ui_settings_modified);
+
+	obs_property_t *blend = obs_properties_add_float_slider(
+		ppts, S_DETAIL_BLEND, TEXT_DETAIL_BLEND, 0.0, 100.0, 1.0);
+	obs_property_float_set_suffix(blend, "%");
+	obs_property_set_long_description(blend, TEXT_DETAIL_BLEND_DESC);
+
+	obs_property_t *dcore = obs_properties_add_float_slider(
+		ppts, S_DETAIL_CORE, TEXT_DETAIL_CORE, 0.0, 0.05, 0.001);
+	obs_property_set_long_description(dcore, TEXT_DETAIL_CORE_DESC);
+
+	obs_property_t *olim = obs_properties_add_float_slider(
+		ppts, S_OVERSHOOT_LIMIT, TEXT_OVERSHOOT_LIMIT, 0.0, 0.15, 0.005);
+	obs_property_set_long_description(olim, TEXT_OVERSHOOT_LIMIT_DESC);
+
+	obs_property_t *skin = obs_properties_add_float_slider(
+		ppts, S_SKIN_PROTECT, TEXT_SKIN_PROTECT, 0.0, 100.0, 5.0);
+	obs_property_float_set_suffix(skin, "%");
+	obs_property_set_long_description(skin, TEXT_SKIN_PROTECT_DESC);
+
+	obs_property_t *bp = obs_properties_add_float_slider(
+		ppts, S_BACKPROJ_STRENGTH, TEXT_BACKPROJ, 0.0, 100.0, 5.0);
+	obs_property_float_set_suffix(bp, "%");
+	obs_property_set_long_description(bp, TEXT_BACKPROJ_DESC);
+
+	obs_property_t *cbic = obs_properties_add_bool(ppts, S_CHROMA_BICUBIC, TEXT_CHROMA_BICUBIC);
+	obs_property_set_long_description(cbic, TEXT_CHROMA_BICUBIC_DESC);
+
 	obs_property_t *cmp = obs_properties_add_float_slider(
 		ppts, S_COMPARE_SPLIT, TEXT_COMPARE_SPLIT, 0.0, 100.0, 1.0);
 	obs_property_float_set_suffix(cmp, "%");
 	obs_property_set_long_description(cmp, TEXT_COMPARE_SPLIT_DESC);
+
+	obs_property_t *diag = obs_properties_add_list(
+		ppts, S_DIAG_MODE, TEXT_DIAG_MODE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(diag, TEXT_DIAG_OFF, S_DIAG_OFF);
+	obs_property_list_add_int(diag, TEXT_DIAG_DIFF5, S_DIAG_DIFF5);
+	obs_property_list_add_int(diag, TEXT_DIAG_OVERSHOOT, S_DIAG_OVERSHOOT);
+	obs_property_list_add_int(diag, TEXT_DIAG_SKIN_MASK, S_DIAG_SKIN_MASK);
+	obs_property_set_long_description(diag, TEXT_DIAG_MODE_DESC);
 
 	if (g_nvvfx_supports_sr) {
 		obs_property_t *sr_mode = obs_properties_add_list(
@@ -1937,8 +2607,16 @@ static void nv_superres_filter_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, S_CUSTOM_HEIGHT, 1080);
 	obs_data_set_default_bool(settings, S_ENABLE_TRUEHDR, false);
 	obs_data_set_default_bool(settings, S_PRESERVE_ALPHA, true);
+	obs_data_set_default_bool(settings, S_DETAIL_CONTROL, false);
+	obs_data_set_default_double(settings, S_DETAIL_BLEND, 100.0);
+	obs_data_set_default_double(settings, S_DETAIL_CORE, 0.006);
+	obs_data_set_default_double(settings, S_OVERSHOOT_LIMIT, 0.02);
+	obs_data_set_default_double(settings, S_BACKPROJ_STRENGTH, 0.0);
+	obs_data_set_default_double(settings, S_SKIN_PROTECT, 0.0);
+	obs_data_set_default_bool(settings, S_CHROMA_BICUBIC, false);
 	obs_data_set_default_double(settings, S_COMPARE_SPLIT, 0.0);
-	obs_data_set_default_double(settings, S_STRENGTH, S_STRENGTH_DEFAULT);
+	obs_data_set_default_int(settings, S_DIAG_MODE, S_DIAG_OFF);
+	obs_data_set_default_double(settings, S_STRENGTH, 0.0);
 
 	if (g_nvvfx_supports_ar) {
 		obs_data_set_default_bool(settings, S_ENABLE_AR, false);
