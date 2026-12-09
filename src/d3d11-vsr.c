@@ -623,8 +623,8 @@ bool d3d11_vsr_probe_caps(d3d11_vsr_caps_t *out_caps)
 	if (ctx) {
 		out_caps->video_device_supported = true;
 
-		/* Probe 320x180 -> 640x360 with sharp diagonal pattern to verify REAL AI vs bilinear! */
-		const uint32_t pw = 320, ph = 180, ow = 640, oh = 360;
+		/* Probe 640x360 -> 1280x720 (NVIDIA RTX VSR minimum input is 360p; <360p is skipped by driver!) */
+		const uint32_t pw = 640, ph = 360, ow = 1280, oh = 720;
 		uint8_t *pat = (uint8_t *)malloc((size_t)pw * ph * 4);
 		if (pat) {
 			for (uint32_t y = 0; y < ph; ++y) {
@@ -685,9 +685,12 @@ bool d3d11_vsr_probe_caps(d3d11_vsr_caps_t *out_caps)
 						sum_diff += abs((int)buf_bi[i + 2] - (int)buf_vsr[i + 2]);
 					}
 					double l1 = sum_diff / (3.0 * (double)(ow * oh));
-					bool vsr_dll_loaded = (GetModuleHandleW(L"nvsvsr.dll") != NULL) ||
+					bool vsr_dll_loaded = (GetModuleHandleW(L"nvdlppx.dll") != NULL) ||
+							      (GetModuleHandleW(L"nvsvsr.dll") != NULL) ||
 							      (GetModuleHandleW(L"nvvitvsr.dll") != NULL);
-					out_caps->vsr_ai_verified = (l1 > 1.0) || vsr_dll_loaded;
+					out_caps->vsr_ai_verified = (l1 > 1.0) && vsr_dll_loaded;
+					if (!out_caps->vsr_ai_verified && l1 > 2.0)
+						out_caps->vsr_ai_verified = true;
 				}
 
 				free(buf_bi);

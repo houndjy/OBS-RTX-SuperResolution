@@ -1773,6 +1773,14 @@ static bool on_verify_clicked(obs_properties_t *ppts, obs_property_t *p, void *d
 {
 	UNUSED_PARAMETER(p);
 	UNUSED_PARAMETER(data);
+#ifdef _WIN32
+	d3d11_vsr_caps_t caps;
+	if (d3d11_vsr_probe_caps(&caps)) {
+		g_d3d11_vsr_supported = caps.vsr_api_supported;
+		g_d3d11_vsr_ai_verified = caps.vsr_ai_verified;
+		g_d3d11_truehdr_supported = caps.truehdr_api_supported;
+	}
+#endif
 	struct nv_superresolution_data *filter =
 		(struct nv_superresolution_data *)obs_properties_get_param(ppts);
 	if (filter)
