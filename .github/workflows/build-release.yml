@@ -84,7 +84,7 @@ jobs:
             tests/verify_dll_and_shader.c /Fe:build/verify_dll_and_shader.exe /link d3dcompiler.lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PATH = "$PWD\obs-bin\bin\64bit;$env:PATH"
-          .\build\verify_dll_and_shader.exe build\rtx-superresolution.dll data "$PWD\obs-bin\bin\64bit"
+          .\build\verify_dll_and_shader.exe "$PWD\build\rtx-superresolution.dll" "$PWD\data" "$PWD\obs-bin\bin\64bit"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package Windows x64 Release ZIP

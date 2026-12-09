@@ -209,8 +209,14 @@ int main(int argc, char **argv)
 	CHECK(abi_ok, "All %d imported obs.dll symbols exist in real OBS 33.0.3 obs.dll (missing=%d)",
 	      checked_imports, missing_imports);
 
+	char full_dll_path[MAX_PATH];
+	if (!GetFullPathNameA(dll_path, MAX_PATH, full_dll_path, NULL)) {
+		strncpy(full_dll_path, dll_path, MAX_PATH - 1);
+		full_dll_path[MAX_PATH - 1] = '\0';
+	}
+
 	SetDllDirectoryA(obs_bin_dir);
-	HMODULE mod = LoadLibraryA(dll_path);
+	HMODULE mod = LoadLibraryA(full_dll_path);
 	DWORD load_err = mod ? 0UL : GetLastError();
 	bool server_no_avrt = false;
 
@@ -222,7 +228,7 @@ int main(int argc, char **argv)
 			printf("  [INFO] Headless Windows Server detected: obs.dll itself failed to load (err=%lu, missing desktop/media system DLL).\n",
 			       obs_err);
 			printf("  [INFO] PE import check against real OBS 33.0.3 obs.dll already passed; verifying exports & ABI via DONT_RESOLVE_DLL_REFERENCES.\n");
-			mod = LoadLibraryExA(dll_path, NULL, DONT_RESOLVE_DLL_REFERENCES);
+			mod = LoadLibraryExA(full_dll_path, NULL, DONT_RESOLVE_DLL_REFERENCES);
 			load_err = mod ? 0UL : GetLastError();
 		} else {
 			FreeLibrary(obs_probe);
@@ -231,7 +237,7 @@ int main(int argc, char **argv)
 
 	CHECK(mod != NULL, "%s('%s') succeeded (err=%lu)",
 	      server_no_avrt ? "LoadLibraryExA(DONT_RESOLVE_DLL_REFERENCES)" : "LoadLibraryA",
-	      dll_path, load_err);
+	      full_dll_path, load_err);
 
 	if (mod) {
 		typedef uint32_t (*ver_fn)(void);
