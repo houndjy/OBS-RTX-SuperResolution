@@ -123,9 +123,9 @@ float4 PSSharpenRCAS(FragData f_in) : TARGET
 	float3 min_all = min(min_n, c.rgb);
 	float3 max_all = max(max_n, c.rgb);
 
-	/* RCAS adaptive weight (clamped to prevent negative/over-bright overshoot) */
+	/* RCAS adaptive weight (clamped to prevent negative/over-bright overshoot and 0/0 NaN on white) */
 	float3 hit_min = min_all / max(max_all * 4.0, float3(0.0001, 0.0001, 0.0001));
-	float3 hit_max = (float3(1.0, 1.0, 1.0) - max_all) / max(float3(4.0, 4.0, 4.0) * min_all - float3(4.0, 4.0, 4.0), float3(-4.0, -4.0, -4.0));
+	float3 hit_max = (float3(1.0, 1.0, 1.0) - max_all) / min(float3(4.0, 4.0, 4.0) * min_all - float3(4.0, 4.0, 4.0), float3(-0.0001, -0.0001, -0.0001));
 	float3 lobe_rgb = max(-hit_min, hit_max);
 	float lobe = clamp(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), -0.1875, 0.0);
 

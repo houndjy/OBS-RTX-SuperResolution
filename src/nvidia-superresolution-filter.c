@@ -172,6 +172,7 @@ struct nv_superresolution_data {
 	obs_source_t *context;
 
 	bool processed_frame;
+	bool has_valid_output;
 	bool done_initial_render;
 	bool is_target_valid;
 	bool invalid_ar_size;
@@ -180,6 +181,7 @@ struct nv_superresolution_data {
 	bool got_new_frame;
 	bool are_images_allocated;
 	bool destroying;
+	uint32_t vsr_err_count;
 
 	/* User settings */
 	int type;
@@ -514,8 +516,12 @@ static enum output_tex_kind decide_output_tex_kind(const struct nv_superresoluti
 	if (filter->type == S_TYPE_D3D11_VSR) {
 		if (filter->enable_truehdr && g_d3d11_truehdr_supported && !input_is_hdr)
 			return OUT_TEX_HDR_PQ;
-		if (input_is_hdr && !filter->apply_ar)
-			return OUT_TEX_HDR_LINEAR;
+		/*
+		 * Note: NVIDIA D3D11 VideoProcessor does NOT support DXGI_FORMAT_R16G16B16A16_FLOAT
+		 * as an input surface (CheckVideoProcessorFormat reports OUTPUT-only).
+		 * Always feed concrete 8-bit UNORM sRGB (tonemapped via render_unorm if HDR) to D3D11 VSR.
+		 */
+		return OUT_TEX_UNORM_SRGB;
 	} else if (filter->type == S_TYPE_NIS_SHADER || filter->type == S_TYPE_METALFX) {
 		if (input_is_hdr && !filter->apply_ar)
 			return OUT_TEX_HDR_LINEAR;
@@ -575,7 +581,8 @@ static bool alloc_obs_textures(struct nv_superresolution_data *filter)
 	destroy_d3d11_nvcv_wrapper(&filter->dst_img);
 
 	if (filter->ar_handle && (filter->type == S_TYPE_D3D11_VSR || filter->type == S_TYPE_NIS_SHADER)) {
-		filter->ar_texture = gs_texture_create(filter->width, filter->height, GS_RGBA_UNORM, 1, NULL, 0);
+		uint32_t ar_flags = (filter->type == S_TYPE_D3D11_VSR) ? GS_RENDER_TARGET : 0;
+		filter->ar_texture = gs_texture_create(filter->width, filter->height, GS_RGBA_UNORM, 1, NULL, ar_flags);
 		if (!filter->ar_texture) {
 			error("Failed to create intermediate AR output texture");
 			rtx_atomic_set(&filter->processing_stopped, true);
@@ -609,7 +616,7 @@ static bool alloc_obs_textures(struct nv_superresolution_data *filter)
 			else if (filter->out_tex_kind == OUT_TEX_HDR_LINEAR)
 				out_fmt = GS_RGBA16F;
 			else
-				out_fmt = GS_RGBA_UNORM;
+				out_fmt = GS_BGRA_UNORM;
 		} else if (filter->type == S_TYPE_METALFX) {
 			out_flags = GS_RENDER_TARGET;
 			out_fmt = (filter->out_tex_kind == OUT_TEX_HDR_LINEAR) ? GS_RGBA16F : GS_BGRA_UNORM;
@@ -636,6 +643,8 @@ static bool alloc_obs_textures(struct nv_superresolution_data *filter)
 	}
 
 	filter->done_initial_render = false;
+	filter->has_valid_output = false;
+	filter->vsr_err_count = 0;
 	return true;
 }
 
@@ -882,10 +891,17 @@ static bool run_d3d11_vsr_pipeline(struct nv_superresolution_data *filter)
 		return false;
 
 	if (!d3d11_vsr_process(filter->d3d11_vsr, in_d11, out_d11)) {
-		error("D3D11 VideoProcessorBlt failed (HRESULT 0x%08lX)",
-		      (unsigned long)d3d11_vsr_last_hr(filter->d3d11_vsr));
+		filter->vsr_err_count++;
+		if (filter->vsr_err_count <= 3u || (filter->vsr_err_count % 300u) == 0u) {
+			error("D3D11 VideoProcessorBlt failed at stage '%s' (HRESULT 0x%08lX, %ux%u -> %ux%u, count=%u)",
+			      d3d11_vsr_last_stage(filter->d3d11_vsr),
+			      (unsigned long)d3d11_vsr_last_hr(filter->d3d11_vsr),
+			      filter->width, filter->height, filter->out_width, filter->out_height,
+			      filter->vsr_err_count);
+		}
 		return false;
 	}
+	filter->vsr_err_count = 0;
 
 	return true;
 }
@@ -1542,7 +1558,7 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 		return;
 	}
 
-	if (filter->processed_frame) {
+	if (filter->processed_frame && filter->has_valid_output) {
 		draw_superresolution(filter);
 		return;
 	}
@@ -1609,7 +1625,7 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 	render_source_to_render_tex(filter, target, parent);
 
 	if (filter->done_initial_render && filter->are_images_allocated) {
-		bool ok = true;
+		bool ok = filter->has_valid_output;
 		if (!async || filter->got_new_frame) {
 			filter->got_new_frame = false;
 			if (filter->type == S_TYPE_NIS_SHADER) {
@@ -1630,9 +1646,10 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 			else {
 				ok = false;
 			}
+			filter->has_valid_output = ok;
 		}
 
-		if (ok) {
+		if (ok && filter->has_valid_output) {
 			filter->processed_frame = true;
 			draw_superresolution(filter);
 		} else {
@@ -1711,14 +1728,15 @@ static void nv_superres_filter_activate(void *data)
 
 /* ---------------- OBS Properties UI ---------------- */
 
-static void update_validation_messages(obs_properties_t *ppts, struct nv_superresolution_data *filter)
+static void update_validation_messages(obs_properties_t *ppts, struct nv_superresolution_data *filter,
+				       int current_type, bool current_ar)
 {
 	if (!ppts || !filter)
 		return;
 
-	bool sr_warn = (filter->type != S_TYPE_NONE) && filter->invalid_sr_size;
-	bool ar_warn = filter->apply_ar && filter->invalid_ar_size;
-	bool vsr_inactive_warn = (filter->type == S_TYPE_D3D11_VSR) && !g_d3d11_vsr_ai_verified;
+	bool sr_warn = (current_type != S_TYPE_NONE) && filter->invalid_sr_size;
+	bool ar_warn = current_ar && filter->invalid_ar_size;
+	bool vsr_inactive_warn = (current_type == S_TYPE_D3D11_VSR) && !g_d3d11_vsr_ai_verified;
 	bool valid = !sr_warn && !ar_warn && !vsr_inactive_warn;
 
 	obs_property_set_visible(obs_properties_get(ppts, S_VALID_TARGET), valid);
@@ -1764,7 +1782,7 @@ static bool on_ui_settings_modified(obs_properties_t *ppts, obs_property_t *p, o
 	struct nv_superresolution_data *filter =
 		(struct nv_superresolution_data *)obs_properties_get_param(ppts);
 	if (filter)
-		update_validation_messages(ppts, filter);
+		update_validation_messages(ppts, filter, type, ar_on);
 
 	return true;
 }
@@ -1773,18 +1791,43 @@ static bool on_verify_clicked(obs_properties_t *ppts, obs_property_t *p, void *d
 {
 	UNUSED_PARAMETER(p);
 	UNUSED_PARAMETER(data);
+	struct nv_superresolution_data *filter =
+		(struct nv_superresolution_data *)obs_properties_get_param(ppts);
 #ifdef _WIN32
 	d3d11_vsr_caps_t caps;
 	if (d3d11_vsr_probe_caps(&caps)) {
 		g_d3d11_vsr_supported = caps.vsr_api_supported;
-		g_d3d11_vsr_ai_verified = caps.vsr_ai_verified;
 		g_d3d11_truehdr_supported = caps.truehdr_api_supported;
+
+		/*
+		 * NVIDIA's RTX VSR driver enforces a single active hardware VSR session per GPU.
+		 * If this OBS process ALREADY has a live verified D3D11 VSR filter running
+		 * (nvdlppx.dll loaded + active VSR stream), a 2nd probe D3D11 device can be
+		 * denied by the driver (L1=0.0). Do not overwrite verified state with a
+		 * false negative caused by self-contention.
+		 */
+		bool live_session_active = filter && filter->d3d11_vsr &&
+					   d3d11_vsr_is_vsr_active(filter->d3d11_vsr) &&
+					   d3d11_vsr_is_driver_dll_loaded();
+		if (caps.vsr_ai_verified) {
+			g_d3d11_vsr_ai_verified = true;
+		} else if (g_d3d11_vsr_ai_verified && live_session_active) {
+			info("D3D11 VSR re-probe skipped overwrite: live VSR session is already active (L1=%.2f, dll=%s)",
+			     caps.vsr_probe_l1, caps.vsr_dll_loaded ? "loaded" : "none");
+		} else {
+			g_d3d11_vsr_ai_verified = false;
+		}
+
+		info("D3D11 VSR status refreshed | GPU: %s | AI Active: %s (probe L1=%.2f, dll=%s) | TrueHDR: %s",
+		     caps.gpu_name,
+		     g_d3d11_vsr_ai_verified ? "YES" : "NO",
+		     caps.vsr_probe_l1,
+		     caps.vsr_dll_loaded ? "loaded" : "none",
+		     g_d3d11_truehdr_supported ? "yes" : "no");
 	}
 #endif
-	struct nv_superresolution_data *filter =
-		(struct nv_superresolution_data *)obs_properties_get_param(ppts);
 	if (filter)
-		update_validation_messages(ppts, filter);
+		update_validation_messages(ppts, filter, filter->type, filter->apply_ar);
 	return true;
 }
 
@@ -1797,19 +1840,19 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 		ppts, S_TYPE, TEXT_FILTER, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_set_long_description(filter_type, TEXT_FILTER_DESC);
 	obs_property_list_add_int(filter_type, TEXT_FILTER_NONE, S_TYPE_NONE);
+#ifdef _WIN32
+	if (g_nvvfx_supports_sr)
+		obs_property_list_add_int(filter_type, TEXT_FILTER_SR, S_TYPE_SR);
+	if (g_nvvfx_supports_up)
+		obs_property_list_add_int(filter_type, TEXT_FILTER_UP, S_TYPE_UP);
+	if (g_d3d11_vsr_supported)
+		obs_property_list_add_int(filter_type, TEXT_FILTER_D3D11_VSR, S_TYPE_D3D11_VSR);
+#endif
+	obs_property_list_add_int(filter_type, TEXT_FILTER_NIS, S_TYPE_NIS_SHADER);
 #ifdef __APPLE__
 	if (g_metalfx_supported)
 		obs_property_list_add_int(filter_type, TEXT_FILTER_METALFX, S_TYPE_METALFX);
 #endif
-#ifdef _WIN32
-	if (g_nvvfx_supports_sr)
-		obs_property_list_add_int(filter_type, TEXT_FILTER_SR, S_TYPE_SR);
-	if (g_d3d11_vsr_supported)
-		obs_property_list_add_int(filter_type, TEXT_FILTER_D3D11_VSR, S_TYPE_D3D11_VSR);
-	if (g_nvvfx_supports_up)
-		obs_property_list_add_int(filter_type, TEXT_FILTER_UP, S_TYPE_UP);
-#endif
-	obs_property_list_add_int(filter_type, TEXT_FILTER_NIS, S_TYPE_NIS_SHADER);
 	obs_property_set_modified_callback(filter_type, on_ui_settings_modified);
 
 	obs_property_t *scale = obs_properties_add_list(
@@ -1882,7 +1925,7 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 	obs_property_t *p_war = obs_properties_add_text(ppts, S_INVALID_WARNING_AR, TEXT_INVALID_WARNING_AR, OBS_TEXT_INFO);
 	obs_property_text_set_info_type(p_war, OBS_TEXT_INFO_WARNING);
 
-	update_validation_messages(ppts, filter);
+	update_validation_messages(ppts, filter, filter->type, filter->apply_ar);
 	return ppts;
 }
 
@@ -1945,10 +1988,12 @@ bool load_nv_superresolution_filter(void)
 		g_d3d11_vsr_ai_verified = caps.vsr_ai_verified;
 		g_d3d11_truehdr_supported = caps.truehdr_api_supported;
 
-		info("GPU detected: %s | D3D11 VSR API: %s (AI Active: %s) | RTX TrueHDR: %s",
+		info("GPU detected: %s | D3D11 VSR API: %s (AI Active: %s, L1=%.2f, dll=%s) | RTX TrueHDR: %s",
 		     g_gpu_name,
 		     g_d3d11_vsr_supported ? "yes" : "no",
 		     g_d3d11_vsr_ai_verified ? "YES - VERIFIED" : "NO - Enable Super Resolution in NVIDIA App!",
+		     caps.vsr_probe_l1,
+		     caps.vsr_dll_loaded ? "loaded" : "none",
 		     g_d3d11_truehdr_supported ? "yes" : "no");
 	}
 

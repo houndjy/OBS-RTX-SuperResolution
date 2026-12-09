@@ -6,7 +6,7 @@ Plugin support and logging helpers (pre-configured for direct/non-CMake builds).
 #include "plugin-support.h"
 
 const char *PLUGIN_NAME = "rtx-superresolution";
-const char *PLUGIN_VERSION = "2.1.2";
+const char *PLUGIN_VERSION = "2.2.0";
 
 void obs_log(int log_level, const char *format, ...)
 {

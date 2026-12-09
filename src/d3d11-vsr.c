@@ -77,14 +77,22 @@ struct d3d11_vsr_ctx {
 	ID3D11Texture2D *cached_out_tex;
 	ID3D11VideoProcessorOutputView *out_view;
 
+	/* Optional GPU-only CopyResource bridge when caller passes SR-only or TYPELESS texture */
+	ID3D11Texture2D *compat_in_tex;
+	uint32_t compat_in_w;
+	uint32_t compat_in_h;
+	DXGI_FORMAT compat_in_fmt;
+
 	d3d11_vsr_params_t params;
 	bool configured;
 	bool use_nv12_stage;
 	bool vsr_active;
 	bool truehdr_active;
+	bool truehdr_ever_enabled;
 	bool is_nvidia;
 	UINT frame_index;
 	HRESULT last_hr;
+	const char *last_stage;
 };
 
 #define SAFE_RELEASE(p)                     \
@@ -162,6 +170,7 @@ d3d11_vsr_ctx_t *d3d11_vsr_create_from_device(ID3D11Device *device)
 	(void)ID3D11DeviceContext_QueryInterface(ctx->imm_ctx, &IID_ID3D11VideoContext1, (void **)&ctx->video_ctx1);
 
 	ctx->last_hr = S_OK;
+	ctx->last_stage = "init";
 	return ctx;
 }
 
@@ -210,6 +219,7 @@ void d3d11_vsr_destroy(d3d11_vsr_ctx_t *ctx)
 
 	d3d11_vsr_reset_views(ctx);
 	destroy_nv12_stage(ctx);
+	SAFE_RELEASE(ctx->compat_in_tex);
 	SAFE_RELEASE(ctx->vp);
 	SAFE_RELEASE(ctx->vp_enum);
 	SAFE_RELEASE(ctx->video_ctx1);
@@ -341,15 +351,18 @@ bool d3d11_vsr_configure(d3d11_vsr_ctx_t *ctx, const d3d11_vsr_params_t *params)
 	bool recreate = !ctx->configured || !ctx->vp || !ctx->vp_enum ||
 			params_need_recreate(&ctx->params, params);
 
-	/* Use NV12 intermediate stage for SDR RGB inputs so NVIDIA VSR & TrueHDR engage properly */
-	bool want_nv12 = ctx->is_nvidia && !params->input_is_hdr_linear &&
-			 (params->enable_vsr || params->enable_truehdr);
+	/*
+	 * Direct BGRA 4:4:4 triggers NVIDIA RTX VSR natively with full chroma fidelity.
+	 * Only use the 2-stage BGRA->NV12 pipeline when RTX TrueHDR (SDR -> HDR10 PQ) is enabled.
+	 */
+	bool want_nv12 = ctx->is_nvidia && !params->input_is_hdr_linear && params->enable_truehdr;
 
 	if (recreate || want_nv12 != ctx->use_nv12_stage) {
 		d3d11_vsr_reset_views(ctx);
 		destroy_nv12_stage(ctx);
 		SAFE_RELEASE(ctx->vp);
 		SAFE_RELEASE(ctx->vp_enum);
+		ctx->truehdr_ever_enabled = false;
 
 		uint32_t vp_in_w = want_nv12 ? ((params->in_width + 1u) & ~1u) : params->in_width;
 		uint32_t vp_in_h = want_nv12 ? ((params->in_height + 1u) & ~1u) : params->in_height;
@@ -370,12 +383,14 @@ bool d3d11_vsr_configure(d3d11_vsr_ctx_t *ctx, const d3d11_vsr_params_t *params)
 		HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(ctx->video_dev, &desc, &ctx->vp_enum);
 		if (FAILED(hr) || !ctx->vp_enum) {
 			ctx->last_hr = hr;
+			ctx->last_stage = "CreateVPEnum";
 			return false;
 		}
 
 		hr = ID3D11VideoDevice_CreateVideoProcessor(ctx->video_dev, ctx->vp_enum, 0, &ctx->vp);
 		if (FAILED(hr) || !ctx->vp) {
 			ctx->last_hr = hr;
+			ctx->last_stage = "CreateVP";
 			SAFE_RELEASE(ctx->vp_enum);
 			return false;
 		}
@@ -441,28 +456,111 @@ bool d3d11_vsr_configure(d3d11_vsr_ctx_t *ctx, const d3d11_vsr_params_t *params)
 		}
 	}
 
-	/* Enable/disable NVIDIA RTX Video HDR (TrueHDR: AI SDR -> HDR10 PQ) */
+	/* Enable/disable NVIDIA RTX Video HDR (TrueHDR: AI SDR -> HDR10 PQ)
+	 * Only invoke kNvidiaTrueHDRInterfaceGUID when turning TrueHDR ON, or when
+	 * turning it OFF after it was previously activated on this VideoProcessor. */
 	ctx->truehdr_active = false;
 	if (ctx->is_nvidia && ctx->video_ctx1) {
 		bool want_hdr = params->enable_truehdr && !params->input_is_hdr_linear;
-		nv_truehdr_stream_ext_t hdr_ext = {
-			.version = NV_TRUEHDR_EXT_VERSION,
-			.method = NV_TRUEHDR_EXT_METHOD,
-			.enable = want_hdr ? 1u : 0u,
-			.reserved = 0u,
-		};
-		HRESULT hr = ID3D11VideoContext_VideoProcessorSetStreamExtension(
-			ctx->video_ctx, ctx->vp, 0, &kNvidiaTrueHDRInterfaceGUID, sizeof(hdr_ext), &hdr_ext);
-		if (SUCCEEDED(hr) && want_hdr) {
-			ctx->truehdr_active = true;
-		} else if (want_hdr) {
-			ctx->last_hr = hr;
+		if (want_hdr || ctx->truehdr_ever_enabled) {
+			nv_truehdr_stream_ext_t hdr_ext = {
+				.version = NV_TRUEHDR_EXT_VERSION,
+				.method = NV_TRUEHDR_EXT_METHOD,
+				.enable = want_hdr ? 1u : 0u,
+				.reserved = 0u,
+			};
+			HRESULT hr = ID3D11VideoContext_VideoProcessorSetStreamExtension(
+				ctx->video_ctx, ctx->vp, 0, &kNvidiaTrueHDRInterfaceGUID, sizeof(hdr_ext), &hdr_ext);
+			if (SUCCEEDED(hr) && want_hdr) {
+				ctx->truehdr_active = true;
+				ctx->truehdr_ever_enabled = true;
+			} else if (want_hdr) {
+				ctx->last_hr = hr;
+			}
 		}
 	}
 
 	ctx->params = *params;
 	ctx->configured = true;
+	ctx->last_stage = "configured";
 	return true;
+}
+
+static bool is_typeless_format(DXGI_FORMAT fmt)
+{
+	switch (fmt) {
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+	case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static DXGI_FORMAT concrete_unorm_format(DXGI_FORMAT fmt)
+{
+	switch (fmt) {
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+		return DXGI_FORMAT_B8G8R8A8_UNORM;
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+		return DXGI_FORMAT_R8G8B8A8_UNORM;
+	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+		return DXGI_FORMAT_B8G8R8X8_UNORM;
+	case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+		return DXGI_FORMAT_R10G10B10A2_UNORM;
+	default:
+		return fmt;
+	}
+}
+
+static ID3D11Texture2D *ensure_compat_input(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *src_tex,
+					    const D3D11_TEXTURE2D_DESC *src_desc)
+{
+	bool need_copy = is_typeless_format(src_desc->Format) ||
+			 ((src_desc->BindFlags & D3D11_BIND_RENDER_TARGET) == 0);
+	if (!need_copy)
+		return src_tex;
+
+	DXGI_FORMAT target_fmt = concrete_unorm_format(src_desc->Format);
+	if (!ctx->compat_in_tex || ctx->compat_in_w != src_desc->Width ||
+	    ctx->compat_in_h != src_desc->Height || ctx->compat_in_fmt != target_fmt) {
+		if (ctx->cached_rgb_in_tex == ctx->compat_in_tex) {
+			SAFE_RELEASE(ctx->rgb_in_view);
+			ctx->cached_rgb_in_tex = NULL;
+		}
+		if (ctx->cached_direct_in_tex == ctx->compat_in_tex) {
+			SAFE_RELEASE(ctx->direct_in_view);
+			ctx->cached_direct_in_tex = NULL;
+		}
+		SAFE_RELEASE(ctx->compat_in_tex);
+
+		D3D11_TEXTURE2D_DESC td;
+		memset(&td, 0, sizeof(td));
+		td.Width = src_desc->Width;
+		td.Height = src_desc->Height;
+		td.MipLevels = 1;
+		td.ArraySize = 1;
+		td.Format = target_fmt;
+		td.SampleDesc.Count = 1;
+		td.Usage = D3D11_USAGE_DEFAULT;
+		td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+
+		HRESULT hr = ID3D11Device_CreateTexture2D(ctx->device, &td, NULL, &ctx->compat_in_tex);
+		if (FAILED(hr) || !ctx->compat_in_tex) {
+			ctx->last_hr = hr;
+			ctx->last_stage = "CompatCreateTex";
+			return NULL;
+		}
+		ctx->compat_in_w = src_desc->Width;
+		ctx->compat_in_h = src_desc->Height;
+		ctx->compat_in_fmt = target_fmt;
+	}
+
+	ID3D11DeviceContext_CopyResource(ctx->imm_ctx, (ID3D11Resource *)ctx->compat_in_tex,
+					 (ID3D11Resource *)src_tex);
+	return ctx->compat_in_tex;
 }
 
 bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
@@ -471,12 +569,35 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 	if (!ctx || !ctx->configured || !ctx->vp || !input_tex || !output_tex)
 		return false;
 
+	D3D11_TEXTURE2D_DESC in_desc, out_desc;
+	ID3D11Texture2D_GetDesc(input_tex, &in_desc);
+	ID3D11Texture2D_GetDesc(output_tex, &out_desc);
+
+	/* Guard against UI/graphics thread resize desync: auto-reconfigure to actual texture sizes */
+	if (in_desc.Width != ctx->params.in_width || in_desc.Height != ctx->params.in_height ||
+	    out_desc.Width != ctx->params.out_width || out_desc.Height != ctx->params.out_height) {
+		d3d11_vsr_params_t updated = ctx->params;
+		updated.in_width = in_desc.Width;
+		updated.in_height = in_desc.Height;
+		updated.out_width = out_desc.Width;
+		updated.out_height = out_desc.Height;
+		if (!d3d11_vsr_configure(ctx, &updated)) {
+			ctx->last_stage = "AutoReconfigure";
+			return false;
+		}
+	}
+
+	/* Ensure input texture has concrete UNORM format & RENDER_TARGET bind flag required by NVIDIA VP */
+	ID3D11Texture2D *effective_in = ensure_compat_input(ctx, input_tex, &in_desc);
+	if (!effective_in)
+		return false;
+
 	HRESULT hr;
 	ID3D11VideoProcessorInputView *stage2_in = NULL;
 
 	if (ctx->use_nv12_stage && ctx->conv_vp && ctx->nv12_out_view && ctx->nv12_in_view) {
 		/* Stage 1: GPU BGRA/RGBA -> NV12 (1:1) */
-		if (ctx->cached_rgb_in_tex != input_tex || !ctx->rgb_in_view) {
+		if (ctx->cached_rgb_in_tex != effective_in || !ctx->rgb_in_view) {
 			SAFE_RELEASE(ctx->rgb_in_view);
 			ctx->cached_rgb_in_tex = NULL;
 
@@ -484,12 +605,13 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 			memset(&ivd, 0, sizeof(ivd));
 			ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
 			hr = ID3D11VideoDevice_CreateVideoProcessorInputView(
-				ctx->video_dev, (ID3D11Resource *)input_tex, ctx->conv_enum, &ivd, &ctx->rgb_in_view);
+				ctx->video_dev, (ID3D11Resource *)effective_in, ctx->conv_enum, &ivd, &ctx->rgb_in_view);
 			if (FAILED(hr) || !ctx->rgb_in_view) {
 				ctx->last_hr = hr;
+				ctx->last_stage = "ConvInputView";
 				return false;
 			}
-			ctx->cached_rgb_in_tex = input_tex;
+			ctx->cached_rgb_in_tex = effective_in;
 		}
 
 		D3D11_VIDEO_PROCESSOR_STREAM s1;
@@ -501,13 +623,14 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 							  ctx->frame_index, 1, &s1);
 		if (FAILED(hr)) {
 			ctx->last_hr = hr;
+			ctx->last_stage = "ConvBlt";
 			return false;
 		}
 
 		stage2_in = ctx->nv12_in_view;
 	} else {
-		/* Direct pass (HDR linear or non-NV12 fallback) */
-		if (ctx->cached_direct_in_tex != input_tex || !ctx->direct_in_view) {
+		/* Direct BGRA/RGBA 4:4:4 pass (full chroma VSR) */
+		if (ctx->cached_direct_in_tex != effective_in || !ctx->direct_in_view) {
 			SAFE_RELEASE(ctx->direct_in_view);
 			ctx->cached_direct_in_tex = NULL;
 
@@ -515,12 +638,13 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 			memset(&ivd, 0, sizeof(ivd));
 			ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
 			hr = ID3D11VideoDevice_CreateVideoProcessorInputView(
-				ctx->video_dev, (ID3D11Resource *)input_tex, ctx->vp_enum, &ivd, &ctx->direct_in_view);
+				ctx->video_dev, (ID3D11Resource *)effective_in, ctx->vp_enum, &ivd, &ctx->direct_in_view);
 			if (FAILED(hr) || !ctx->direct_in_view) {
 				ctx->last_hr = hr;
+				ctx->last_stage = "DirectInputView";
 				return false;
 			}
-			ctx->cached_direct_in_tex = input_tex;
+			ctx->cached_direct_in_tex = effective_in;
 		}
 		stage2_in = ctx->direct_in_view;
 	}
@@ -536,6 +660,7 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 			ctx->video_dev, (ID3D11Resource *)output_tex, ctx->vp_enum, &ovd, &ctx->out_view);
 		if (FAILED(hr) || !ctx->out_view) {
 			ctx->last_hr = hr;
+			ctx->last_stage = "OutputView";
 			return false;
 		}
 		ctx->cached_out_tex = output_tex;
@@ -550,6 +675,7 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 	hr = ID3D11VideoContext_VideoProcessorBlt(ctx->video_ctx, ctx->vp, ctx->out_view,
 						  ctx->frame_index++, 1, &s2);
 	ctx->last_hr = hr;
+	ctx->last_stage = SUCCEEDED(hr) ? "ok" : "MainBlt";
 	return SUCCEEDED(hr);
 }
 
@@ -596,6 +722,41 @@ static bool probe_readback_bytes(ID3D11Device *dev, ID3D11DeviceContext *ctx,
 	return true;
 }
 
+bool d3d11_vsr_is_driver_dll_loaded(void)
+{
+	return (GetModuleHandleW(L"nvdlppx.dll") != NULL) ||
+	       (GetModuleHandleW(L"nvsvsr.dll") != NULL) ||
+	       (GetModuleHandleW(L"nvvitvsr.dll") != NULL);
+}
+
+static IDXGIAdapter1 *find_nvidia_adapter(void)
+{
+	IDXGIFactory1 *factory = NULL;
+	if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory)) || !factory)
+		return NULL;
+
+	IDXGIAdapter1 *found = NULL;
+	for (UINT idx = 0;; ++idx) {
+		IDXGIAdapter1 *cand = NULL;
+		if (IDXGIFactory1_EnumAdapters1(factory, idx, &cand) == DXGI_ERROR_NOT_FOUND)
+			break;
+		if (!cand)
+			continue;
+
+		DXGI_ADAPTER_DESC1 ad;
+		memset(&ad, 0, sizeof(ad));
+		if (SUCCEEDED(IDXGIAdapter1_GetDesc1(cand, &ad)) &&
+		    (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+		    ad.VendorId == NVIDIA_PCI_VENDOR_ID) {
+			found = cand;
+			break;
+		}
+		SAFE_RELEASE(cand);
+	}
+	SAFE_RELEASE(factory);
+	return found;
+}
+
 bool d3d11_vsr_probe_caps(d3d11_vsr_caps_t *out_caps)
 {
 	if (!out_caps)
@@ -607,20 +768,27 @@ bool d3d11_vsr_probe_caps(d3d11_vsr_caps_t *out_caps)
 	const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
 	D3D_FEATURE_LEVEL chosen = D3D_FEATURE_LEVEL_11_0;
 
-	HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+	/* Explicitly select the NVIDIA GPU adapter on dual-GPU / Optimus systems */
+	IDXGIAdapter1 *nv_adapter = find_nvidia_adapter();
+	D3D_DRIVER_TYPE drv_type = nv_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+
+	HRESULT hr = D3D11CreateDevice((IDXGIAdapter *)nv_adapter, drv_type, NULL,
 				       D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
 				       levels, 2, D3D11_SDK_VERSION, &device, &chosen, &imm_ctx);
 	if (FAILED(hr) || !device) {
-		hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+		hr = D3D11CreateDevice((IDXGIAdapter *)nv_adapter, drv_type, NULL,
+				       D3D11_CREATE_DEVICE_BGRA_SUPPORT,
 				       levels, 2, D3D11_SDK_VERSION, &device, &chosen, &imm_ctx);
-		if (FAILED(hr) || !device)
-			return false;
 	}
+	SAFE_RELEASE(nv_adapter);
+	if (FAILED(hr) || !device)
+		return false;
 
 	query_adapter_info(device, &out_caps->is_nvidia_gpu, out_caps->gpu_name, sizeof(out_caps->gpu_name));
 
-	d3d11_vsr_ctx_t *ctx = d3d11_vsr_create_from_device(device);
-	if (ctx) {
+	d3d11_vsr_ctx_t *ctx_bi = d3d11_vsr_create_from_device(device);
+	d3d11_vsr_ctx_t *ctx_vsr = d3d11_vsr_create_from_device(device);
+	if (ctx_bi && ctx_vsr) {
 		out_caps->video_device_supported = true;
 
 		/* Probe 640x360 -> 1280x720 (NVIDIA RTX VSR minimum input is 360p; <360p is skipped by driver!) */
@@ -656,25 +824,22 @@ bool d3d11_vsr_probe_caps(d3d11_vsr_caps_t *out_caps)
 			free(pat);
 
 			if (in_t && out_t) {
-				d3d11_vsr_params_t p_vsr = {pw, ph, ow, oh, true, false, false};
-
 				uint8_t *buf_bi = NULL, *buf_vsr = NULL;
 				size_t len_bi = 0, len_vsr = 0;
 
-				/* 1. Run with NV12 stage + VSR ON */
-				if (d3d11_vsr_configure(ctx, &p_vsr)) {
-					out_caps->vsr_api_supported = ctx->vsr_active;
-					for (int k = 0; k < 3; ++k)
-						d3d11_vsr_process(ctx, in_t, out_t);
-					probe_readback_bytes(device, imm_ctx, out_t, &buf_vsr, &len_vsr);
-
-					/* 2. Disable ONLY VSR on the SAME NV12 VideoProcessor (true apples-to-apples NV12 baseline!) */
-					nv_vsr_stream_ext_t off_ext = {NV_VSR_EXT_VERSION, NV_VSR_EXT_METHOD_VSR, 0u};
-					ID3D11VideoContext_VideoProcessorSetStreamExtension(
-						ctx->video_ctx, ctx->vp, 0, &kNvidiaPPEInterfaceGUID,
-						sizeof(off_ext), &off_ext);
-					d3d11_vsr_process(ctx, in_t, out_t);
+				/* 1. Clean baseline on dedicated VP with VSR OFF (never touched VSR ext ON) */
+				d3d11_vsr_params_t p_off = {pw, ph, ow, oh, false, false, false};
+				if (d3d11_vsr_configure(ctx_bi, &p_off) && d3d11_vsr_process(ctx_bi, in_t, out_t)) {
 					probe_readback_bytes(device, imm_ctx, out_t, &buf_bi, &len_bi);
+				}
+
+				/* 2. Direct BGRA 4:4:4 pass on dedicated VP with VSR ON */
+				d3d11_vsr_params_t p_vsr = {pw, ph, ow, oh, true, false, false};
+				if (d3d11_vsr_configure(ctx_vsr, &p_vsr)) {
+					out_caps->vsr_api_supported = ctx_vsr->vsr_active;
+					for (int k = 0; k < 3; ++k)
+						d3d11_vsr_process(ctx_vsr, in_t, out_t);
+					probe_readback_bytes(device, imm_ctx, out_t, &buf_vsr, &len_vsr);
 				}
 
 				if (buf_bi && buf_vsr && len_bi == len_vsr) {
@@ -685,9 +850,9 @@ bool d3d11_vsr_probe_caps(d3d11_vsr_caps_t *out_caps)
 						sum_diff += abs((int)buf_bi[i + 2] - (int)buf_vsr[i + 2]);
 					}
 					double l1 = sum_diff / (3.0 * (double)(ow * oh));
-					bool vsr_dll_loaded = (GetModuleHandleW(L"nvdlppx.dll") != NULL) ||
-							      (GetModuleHandleW(L"nvsvsr.dll") != NULL) ||
-							      (GetModuleHandleW(L"nvvitvsr.dll") != NULL);
+					bool vsr_dll_loaded = d3d11_vsr_is_driver_dll_loaded();
+					out_caps->vsr_probe_l1 = l1;
+					out_caps->vsr_dll_loaded = vsr_dll_loaded;
 					out_caps->vsr_ai_verified = (l1 > 1.0) && vsr_dll_loaded;
 					if (!out_caps->vsr_ai_verified && l1 > 2.0)
 						out_caps->vsr_ai_verified = true;
@@ -696,12 +861,12 @@ bool d3d11_vsr_probe_caps(d3d11_vsr_caps_t *out_caps)
 				free(buf_bi);
 				free(buf_vsr);
 
-				/* 2. Probe TrueHDR (NV12 -> R10G10B10A2 PQ) */
+				/* 3. Probe TrueHDR (NV12 -> R10G10B10A2 PQ) */
 				if (out_pq) {
 					d3d11_vsr_params_t p_hdr = {pw, ph, ow, oh, false, true, false};
-					if (d3d11_vsr_configure(ctx, &p_hdr)) {
-						out_caps->truehdr_api_supported = ctx->truehdr_active;
-						if (ctx->truehdr_active && d3d11_vsr_process(ctx, in_t, out_pq)) {
+					if (d3d11_vsr_configure(ctx_vsr, &p_hdr)) {
+						out_caps->truehdr_api_supported = ctx_vsr->truehdr_active;
+						if (ctx_vsr->truehdr_active && d3d11_vsr_process(ctx_vsr, in_t, out_pq)) {
 							out_caps->truehdr_verified = true;
 						}
 					}
@@ -712,8 +877,11 @@ bool d3d11_vsr_probe_caps(d3d11_vsr_caps_t *out_caps)
 			SAFE_RELEASE(out_t);
 			SAFE_RELEASE(in_t);
 		}
-		d3d11_vsr_destroy(ctx);
 	}
+	if (ctx_vsr)
+		d3d11_vsr_destroy(ctx_vsr);
+	if (ctx_bi)
+		d3d11_vsr_destroy(ctx_bi);
 
 	SAFE_RELEASE(imm_ctx);
 	SAFE_RELEASE(device);
@@ -723,6 +891,11 @@ bool d3d11_vsr_probe_caps(d3d11_vsr_caps_t *out_caps)
 HRESULT d3d11_vsr_last_hr(const d3d11_vsr_ctx_t *ctx)
 {
 	return ctx ? ctx->last_hr : E_POINTER;
+}
+
+const char *d3d11_vsr_last_stage(const d3d11_vsr_ctx_t *ctx)
+{
+	return (ctx && ctx->last_stage) ? ctx->last_stage : "unknown";
 }
 
 bool d3d11_vsr_is_vsr_active(const d3d11_vsr_ctx_t *ctx)

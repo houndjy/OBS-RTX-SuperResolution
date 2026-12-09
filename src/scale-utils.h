@@ -110,39 +110,42 @@ static inline void rtx_compute_output_size(int type, int scale_mode, uint32_t in
 		factor = 4.0;
 		break;
 	case S_SCALE_TARGET_1080:
-		if (flex) {
-			uint32_t target_h = 1080u;
-			double aspect = (double)in_w / (double)in_h;
-			*out_h = target_h;
-			*out_w = rtx_align_even((uint32_t)(target_h * aspect + 0.5));
-			return;
-		}
-		factor = 1.5;
-		break;
 	case S_SCALE_TARGET_1440:
+	case S_SCALE_TARGET_2160: {
+		uint32_t target_h = (scale_mode == S_SCALE_TARGET_1080)
+					    ? 1080u
+					    : (scale_mode == S_SCALE_TARGET_1440 ? 1440u : 2160u);
 		if (flex) {
-			uint32_t target_h = 1440u;
 			double aspect = (double)in_w / (double)in_h;
 			*out_h = target_h;
 			*out_w = rtx_align_even((uint32_t)(target_h * aspect + 0.5));
 			return;
 		}
-		factor = 2.0;
-		break;
-	case S_SCALE_TARGET_2160:
-		if (flex) {
-			uint32_t target_h = 2160u;
+		/* For Maxine, snap to exact supported ratio if target_h matches one (1x, 4/3, 1.5x, 2x, 3x, 4x) */
+		if (target_h == in_h) {
+			factor = 1.0;
+		} else if (3u * target_h == 4u * in_h) {
+			factor = 4.0 / 3.0;
+		} else if (2u * target_h == 3u * in_h) {
+			factor = 1.5;
+		} else if (target_h == 2u * in_h) {
+			factor = 2.0;
+		} else if (target_h == 3u * in_h) {
+			factor = 3.0;
+		} else if (target_h == 4u * in_h) {
+			factor = 4.0;
+		} else {
 			double aspect = (double)in_w / (double)in_h;
 			*out_h = target_h;
-			*out_w = rtx_align_even((uint32_t)(target_h * aspect + 0.5));
+			*out_w = (uint32_t)(target_h * aspect + 0.5);
 			return;
 		}
-		factor = 2.0;
 		break;
+	}
 	case S_SCALE_CUSTOM:
-		if (flex && custom_w >= FLEX_UPSCALE_MIN_WIDTH && custom_h >= FLEX_UPSCALE_MIN_HEIGHT) {
-			*out_w = rtx_align_even(custom_w);
-			*out_h = rtx_align_even(custom_h);
+		if (custom_w >= FLEX_UPSCALE_MIN_WIDTH && custom_h >= FLEX_UPSCALE_MIN_HEIGHT) {
+			*out_w = flex ? rtx_align_even(custom_w) : custom_w;
+			*out_h = flex ? rtx_align_even(custom_h) : custom_h;
 			return;
 		}
 		*out_w = in_w;
@@ -163,25 +166,51 @@ static inline void rtx_compute_output_size(int type, int scale_mode, uint32_t in
 	}
 }
 
+/* Infers Maxine scale bucket [0..5] from exact (x1,y1)->(x2,y2) ratio, or -1 if unsupported. */
+static inline int rtx_infer_maxine_scale_bucket(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
+{
+	if (x1 == 0 || y1 == 0 || x2 == 0 || y2 == 0)
+		return -1;
+	if (x2 == x1 && y2 == y1)
+		return S_SCALE_NONE;
+	if (3ull * x2 == 4ull * x1 && 3ull * y2 == 4ull * y1)
+		return S_SCALE_133x;
+	if (2ull * x2 == 3ull * x1 && 2ull * y2 == 3ull * y1)
+		return S_SCALE_15x;
+	if (x2 == 2u * x1 && y2 == 2u * y1)
+		return S_SCALE_2x;
+	if (x2 == 3u * x1 && y2 == 3u * y1)
+		return S_SCALE_3x;
+	if (x2 == 4u * x1 && y2 == 4u * y1)
+		return S_SCALE_4x;
+	return -1;
+}
+
 /*
  * Validates Maxine AR or SR/Upscale source & output dimensions.
- * NVIDIA Maxine SDK enforces exact integer aspect ratio equality (x1*y2 == y1*x2).
+ * NVIDIA Maxine SDK enforces exact integer aspect ratio equality (x1*y2 == y1*x2)
+ * and one of the exact supported scale factors (1x, 4/3x, 1.5x, 2x, 3x, 4x).
  */
 static inline bool rtx_validate_maxine_size(int scale_mode, uint32_t x1, uint32_t y1,
 					    uint32_t x2, uint32_t y2)
 {
-	if (scale_mode < 0 || scale_mode >= S_SCALE_MAXINE_N)
-		return false;
 	if (x1 == 0 || y1 == 0 || x2 == 0 || y2 == 0)
 		return false;
 
 	if ((uint64_t)x1 * (uint64_t)y2 != (uint64_t)y1 * (uint64_t)x2)
 		return false;
 
-	uint32_t min_w = nv_maxine_resolutions[scale_mode][0][0];
-	uint32_t max_w = nv_maxine_resolutions[scale_mode][1][0];
-	uint32_t min_h = nv_maxine_resolutions[scale_mode][0][1];
-	uint32_t max_h = nv_maxine_resolutions[scale_mode][1][1];
+	int bucket = scale_mode;
+	if (bucket < 0 || bucket >= S_SCALE_MAXINE_N) {
+		bucket = rtx_infer_maxine_scale_bucket(x1, y1, x2, y2);
+		if (bucket < 0)
+			return false;
+	}
+
+	uint32_t min_w = nv_maxine_resolutions[bucket][0][0];
+	uint32_t max_w = nv_maxine_resolutions[bucket][1][0];
+	uint32_t min_h = nv_maxine_resolutions[bucket][0][1];
+	uint32_t max_h = nv_maxine_resolutions[bucket][1][1];
 
 	return (x1 >= min_w && x1 <= max_w && y1 >= min_h && y1 <= max_h);
 }

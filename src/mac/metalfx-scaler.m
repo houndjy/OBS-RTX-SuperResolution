@@ -50,6 +50,8 @@ Zero-Copy GPU pipelines:
 @property (nonatomic, assign) uint32_t outW;
 @property (nonatomic, assign) uint32_t outH;
 @property (nonatomic, assign) BOOL isHdr;
+@property (nonatomic, assign) MTLPixelFormat inPixFmt;
+@property (nonatomic, assign) MTLPixelFormat outPixFmt;
 @property (nonatomic, assign) BOOL configured;
 
 - (void)releaseGLBridge;
@@ -300,9 +302,65 @@ bool metalfx_configure(metalfx_ctx_t *raw_ctx, uint32_t in_w, uint32_t in_h,
 		ctx.outW = out_w;
 		ctx.outH = out_h;
 		ctx.isHdr = hdr;
+		ctx.inPixFmt = pix_fmt;
+		ctx.outPixFmt = pix_fmt;
 		ctx.configured = YES;
 		return true;
 	}
+}
+
+static BOOL rebuild_metal_textures_for_formats(MetalFXContext *ctx,
+					       MTLPixelFormat in_fmt,
+					       MTLPixelFormat out_fmt)
+{
+	MTLTextureDescriptor *in_desc =
+		[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:in_fmt
+								   width:ctx.inW
+								  height:ctx.inH
+							       mipmapped:NO];
+	in_desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+	in_desc.storageMode = MTLStorageModePrivate;
+
+	MTLTextureDescriptor *out_desc =
+		[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_fmt
+								   width:ctx.outW
+								  height:ctx.outH
+							       mipmapped:NO];
+	out_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
+			 MTLTextureUsageShaderWrite;
+	out_desc.storageMode = MTLStorageModePrivate;
+
+	id<MTLTexture> new_in = [ctx.device newTextureWithDescriptor:in_desc];
+	id<MTLTexture> new_out = [ctx.device newTextureWithDescriptor:out_desc];
+	if (!new_in || !new_out)
+		return NO;
+
+	MTLFXSpatialScalerDescriptor *sd = [[MTLFXSpatialScalerDescriptor alloc] init];
+	sd.inputWidth = ctx.inW;
+	sd.inputHeight = ctx.inH;
+	sd.outputWidth = ctx.outW;
+	sd.outputHeight = ctx.outH;
+	sd.colorTextureFormat = in_fmt;
+	sd.outputTextureFormat = out_fmt;
+	sd.colorProcessingMode = ctx.isHdr
+					 ? MTLFXSpatialScalerColorProcessingModeHDR
+					 : MTLFXSpatialScalerColorProcessingModePerceptual;
+
+	id<MTLFXSpatialScaler> new_scaler = [sd newSpatialScalerWithDevice:ctx.device];
+	if (!new_scaler)
+		return NO;
+
+	new_scaler.inputContentWidth = ctx.inW;
+	new_scaler.inputContentHeight = ctx.inH;
+	new_scaler.colorTexture = new_in;
+	new_scaler.outputTexture = new_out;
+
+	ctx.mtlInTex = new_in;
+	ctx.mtlOutTex = new_out;
+	ctx.scaler = new_scaler;
+	ctx.inPixFmt = in_fmt;
+	ctx.outPixFmt = out_fmt;
+	return YES;
 }
 
 bool metalfx_process(metalfx_ctx_t *raw_ctx, void *in_tex_obj, void *out_tex_obj)
@@ -324,8 +382,11 @@ bool metalfx_process(metalfx_ctx_t *raw_ctx, void *in_tex_obj, void *out_tex_obj
 				return false;
 
 			GLint prev_read_fbo = 0, prev_draw_fbo = 0;
+			GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
 			glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
 			glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+			if (prev_scissor)
+				glDisable(GL_SCISSOR_TEST);
 
 			glBindFramebuffer(GL_READ_FRAMEBUFFER, ctx.glFboRead);
 			glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
@@ -357,12 +418,27 @@ bool metalfx_process(metalfx_ctx_t *raw_ctx, void *in_tex_obj, void *out_tex_obj
 
 			glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read_fbo);
 			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw_fbo);
+			if (prev_scissor)
+				glEnable(GL_SCISSOR_TEST);
 			return true;
 		} else if (ctx.deviceType == OBS_GS_DEVICE_METAL) {
 			id<MTLTexture> obs_in = (__bridge id<MTLTexture>)in_tex_obj;
 			id<MTLTexture> obs_out = (__bridge id<MTLTexture>)out_tex_obj;
 			if (!obs_in || !obs_out)
 				return false;
+
+			if (obs_in.width < ctx.inW || obs_in.height < ctx.inH ||
+			    obs_out.width < ctx.outW || obs_out.height < ctx.outH)
+				return false;
+
+			/* Match actual OBS Metal texture pixel formats to prevent blit format mismatch crashes */
+			if (ctx.inPixFmt != obs_in.pixelFormat || ctx.outPixFmt != obs_out.pixelFormat) {
+				if (!rebuild_metal_textures_for_formats(ctx, obs_in.pixelFormat,
+									obs_out.pixelFormat)) {
+					return false;
+				}
+				scaler = ctx.scaler;
+			}
 
 			id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];
 

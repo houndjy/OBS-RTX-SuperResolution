@@ -37,6 +37,8 @@ typedef struct d3d11_vsr_caps {
 	bool video_device_supported;
 	bool vsr_api_supported;     /* Driver accepts kNvidiaPPEInterfaceGUID */
 	bool vsr_ai_verified;       /* True ONLY if pixel-diff vs bilinear proved AI VSR engaged */
+	bool vsr_dll_loaded;        /* True if nvdlppx.dll / nvsvsr.dll / nvvitvsr.dll is loaded */
+	double vsr_probe_l1;        /* Measured L1 pixel delta (0..255 scale) vs bilinear baseline */
 	bool truehdr_api_supported; /* Driver accepts kNvidiaTrueHDRInterfaceGUID */
 	bool truehdr_verified;      /* True if NV12 -> PQ TrueHDR output verified */
 	char gpu_name[128];
@@ -81,9 +83,11 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 
 /* Queries status / last error code for diagnostics */
 HRESULT d3d11_vsr_last_hr(const d3d11_vsr_ctx_t *ctx);
+const char *d3d11_vsr_last_stage(const d3d11_vsr_ctx_t *ctx);
 bool d3d11_vsr_is_vsr_active(const d3d11_vsr_ctx_t *ctx);
 bool d3d11_vsr_is_truehdr_active(const d3d11_vsr_ctx_t *ctx);
 bool d3d11_vsr_is_nv12_pipeline(const d3d11_vsr_ctx_t *ctx);
+bool d3d11_vsr_is_driver_dll_loaded(void);
 
 #ifdef __cplusplus
 }
