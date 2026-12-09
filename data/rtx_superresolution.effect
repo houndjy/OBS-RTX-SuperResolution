@@ -2,13 +2,17 @@
 
 uniform float4x4 ViewProj;
 uniform texture2d image;
-uniform texture2d image_upcsaled;
+uniform texture2d image_upscaled;
+uniform texture2d alpha_source;
 uniform float multiplier;
+uniform float sdr_white_nits;
+uniform float preserve_alpha;
+uniform float compare_split;
 
 sampler_state texSampler {
-	Filter    = Linear;
-	AddressU  = Clamp;
-	AddressV  = Clamp;
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
 };
 
 struct VertData {
@@ -25,96 +29,190 @@ struct FragData {
 	float2 uv  : TEXCOORD0;
 };
 
-struct FragPos {
-	float4 pos : POSITION;
-};
-
 VertInOut VSDefault(VertData v_in)
 {
 	VertInOut v_out;
 	v_out.uv = v_in.uv;
-	v_out.pos = mul(float4(v_in.pos.xyz, 1.), ViewProj);
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
 	return v_out;
 }
 
-FragPos VSConvertUnorm(uint id : VERTEXID)
+float SampleAlpha(float2 uv)
 {
-	float idHigh = float(id >> 1);
-	float idLow = float(id & uint(1));
-
-	float x = idHigh * 4.0 - 1.0;
-	float y = idLow * 4.0 - 1.0;
-
-	FragPos vert_out;
-	vert_out.pos = float4(x, y, 0.0, 1.0);
-	return vert_out;
+	return (preserve_alpha > 0.5) ? alpha_source.Sample(texSampler, uv).a : 1.0;
 }
 
-float4 Image(FragData f_in)
+float4 SampleUpscaledSrgbToLinear(float2 uv)
 {
-	float4 rgba = image_upcsaled.Sample(texSampler, f_in.uv);
-	return rgba;
+	float3 rgb = srgb_nonlinear_to_linear(saturate(image_upscaled.Sample(texSampler, uv).rgb));
+	float a = SampleAlpha(uv);
+	return float4(rgb * a, a);
 }
+
+float4 SampleUpscaledLinear(float2 uv)
+{
+	float3 rgb = image_upscaled.Sample(texSampler, uv).rgb;
+	float a = SampleAlpha(uv);
+	return float4(rgb * a, a);
+}
+
+float3 SamplePQToLinearRec709Normalized(float2 uv)
+{
+	float3 pq = saturate(image_upscaled.Sample(texSampler, uv).rgb);
+	float3 lin2020 = float3(
+		st2084_to_linear_channel(pq.r),
+		st2084_to_linear_channel(pq.g),
+		st2084_to_linear_channel(pq.b));
+	return rec2020_to_rec709(lin2020);
+}
+
+float4 ApplyCompareSplit(float2 uv, float4 upscaled_rgba, float orig_multiplier)
+{
+	if (compare_split <= 0.001)
+		return upscaled_rgba;
+	if (abs(uv.x - compare_split) < 0.0015)
+		return float4(0.15, 0.95, 0.35, 1.0);
+	if (uv.x < compare_split) {
+		float4 orig = alpha_source.Sample(texSampler, uv);
+		orig.rgb *= orig_multiplier;
+		if (preserve_alpha <= 0.5)
+			orig.a = 1.0;
+		return orig;
+	}
+	return upscaled_rgba;
+}
+
+/* -------------------- UNORM (sRGB-encoded) Output Techniques -------------------- */
 
 float4 PSImage(FragData f_in) : TARGET
 {
-	float4 rgba = float4(srgb_nonlinear_to_linear(Image(f_in).rgb), 1.0);
-	return rgba;
+	return ApplyCompareSplit(f_in.uv, SampleUpscaledSrgbToLinear(f_in.uv), 1.0);
 }
 
 float4 PSImageMultiply(FragData f_in) : TARGET
 {
-	float4 rgba = Image(f_in);
+	float4 rgba = SampleUpscaledSrgbToLinear(f_in.uv);
 	rgba.rgb *= multiplier;
-	return rgba;
+	return ApplyCompareSplit(f_in.uv, rgba, multiplier);
 }
 
 float4 PSImageTonemap(FragData f_in) : TARGET
 {
-	float4 rgba = Image(f_in);
+	float4 rgba = SampleUpscaledSrgbToLinear(f_in.uv);
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
 	rgba.rgb = rec2020_to_rec709(rgba.rgb);
-	return rgba;
+	return ApplyCompareSplit(f_in.uv, rgba, 1.0);
 }
 
 float4 PSImageMultiplyTonemap(FragData f_in) : TARGET
 {
-	float4 rgba = Image(f_in);
+	float4 rgba = SampleUpscaledSrgbToLinear(f_in.uv);
 	rgba.rgb *= multiplier;
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
 	rgba.rgb = rec2020_to_rec709(rgba.rgb);
-	return rgba;
+	return ApplyCompareSplit(f_in.uv, rgba, multiplier);
 }
 
-float4 PSConvertUnorm(FragPos f_in) : TARGET
+/* -------------------- Linear FP16 (HDR Passthrough) Output Techniques -------------------- */
+
+float4 PSLinear(FragData f_in) : TARGET
 {
-	float4 rgba = image.Load(int3(f_in.pos.xy, 0));
-	rgba.rgb = srgb_linear_to_nonlinear(rgba.rgb);
-	return rgba;
+	return ApplyCompareSplit(f_in.uv, SampleUpscaledLinear(f_in.uv), 1.0);
 }
 
-float4 PSConvertUnormTonemap(FragPos f_in) : TARGET
+float4 PSLinearMultiply(FragData f_in) : TARGET
 {
-	float4 rgba = image.Load(int3(f_in.pos.xy, 0));
+	float4 rgba = SampleUpscaledLinear(f_in.uv);
+	rgba.rgb *= multiplier;
+	return ApplyCompareSplit(f_in.uv, rgba, multiplier);
+}
+
+float4 PSLinearTonemap(FragData f_in) : TARGET
+{
+	float4 rgba = SampleUpscaledLinear(f_in.uv);
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
 	rgba.rgb = rec2020_to_rec709(rgba.rgb);
-	rgba.rgb = srgb_linear_to_nonlinear(rgba.rgb);
-	return rgba;
+	return ApplyCompareSplit(f_in.uv, rgba, 1.0);
 }
 
-float4 PSConvertUnormMultiplyTonemap(FragPos f_in) : TARGET
+float4 PSLinearMultiplyTonemap(FragData f_in) : TARGET
 {
-	float4 rgba = image.Load(int3(f_in.pos.xy, 0));
+	float4 rgba = SampleUpscaledLinear(f_in.uv);
 	rgba.rgb *= multiplier;
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
 	rgba.rgb = rec2020_to_rec709(rgba.rgb);
-	rgba.rgb = srgb_linear_to_nonlinear(rgba.rgb);
+	return ApplyCompareSplit(f_in.uv, rgba, multiplier);
+}
+
+/* -------------------- NVIDIA RTX TrueHDR (ST.2084 PQ Rec.2020) Output Techniques -------------------- */
+
+float4 PSPQToExtended(FragData f_in) : TARGET
+{
+	float3 lin709 = SamplePQToLinearRec709Normalized(f_in.uv);
+	float scale = 10000.0 / max(sdr_white_nits, 80.0);
+	float a = SampleAlpha(f_in.uv);
+	return ApplyCompareSplit(f_in.uv, float4(lin709 * scale * a, a), 1.0);
+}
+
+float4 PSPQToScRGB(FragData f_in) : TARGET
+{
+	float3 lin709 = SamplePQToLinearRec709Normalized(f_in.uv);
+	float scale = 10000.0 / 80.0;
+	float a = SampleAlpha(f_in.uv);
+	return ApplyCompareSplit(f_in.uv, float4(lin709 * scale * a, a), max(sdr_white_nits, 80.0) / 80.0);
+}
+
+float4 PSPQToSDR(FragData f_in) : TARGET
+{
+	float3 pq = saturate(image_upscaled.Sample(texSampler, f_in.uv).rgb);
+	float3 lin2020 = float3(
+		st2084_to_linear_channel(pq.r),
+		st2084_to_linear_channel(pq.g),
+		st2084_to_linear_channel(pq.b));
+	float3 mapped2020 = maxRGB_eetf_linear_to_linear(lin2020, 1000.0, max(sdr_white_nits, 80.0));
+	float3 lin709 = saturate(rec2020_to_rec709(mapped2020 * (10000.0 / max(sdr_white_nits, 80.0))));
+	float a = SampleAlpha(f_in.uv);
+	return ApplyCompareSplit(f_in.uv, float4(lin709 * a, a), 1.0);
+}
+
+/* -------------------- Cross-Platform Input Conversion Passes (D3D11 / OpenGL / Metal) -------------------- */
+
+float4 PSConvertUnorm(FragData f_in) : TARGET
+{
+	float4 rgba = image.Sample(texSampler, f_in.uv);
+	float3 rgb = (rgba.a > 0.0001) ? (rgba.rgb / rgba.a) : rgba.rgb;
+	rgba.rgb = srgb_linear_to_nonlinear(saturate(rgb));
 	return rgba;
 }
+
+float4 PSConvertUnormTonemap(FragData f_in) : TARGET
+{
+	float4 rgba = image.Sample(texSampler, f_in.uv);
+	float3 rgb = (rgba.a > 0.0001) ? (rgba.rgb / rgba.a) : rgba.rgb;
+	rgb = rec709_to_rec2020(max(rgb, float3(0.0, 0.0, 0.0)));
+	rgb = reinhard(rgb);
+	rgb = rec2020_to_rec709(rgb);
+	rgba.rgb = srgb_linear_to_nonlinear(saturate(rgb));
+	return rgba;
+}
+
+float4 PSConvertUnormMultiplyTonemap(FragData f_in) : TARGET
+{
+	float4 rgba = image.Sample(texSampler, f_in.uv);
+	float3 rgb = (rgba.a > 0.0001) ? (rgba.rgb / rgba.a) : rgba.rgb;
+	rgb *= multiplier;
+	rgb = rec709_to_rec2020(max(rgb, float3(0.0, 0.0, 0.0)));
+	rgb = reinhard(rgb);
+	rgb = rec2020_to_rec709(rgb);
+	rgba.rgb = srgb_linear_to_nonlinear(saturate(rgb));
+	return rgba;
+}
+
+/* -------------------- Techniques -------------------- */
 
 technique Draw
 {
@@ -152,11 +250,74 @@ technique DrawMultiplyTonemap
 	}
 }
 
+technique DrawLinear
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLinear(f_in);
+	}
+}
+
+technique DrawLinearMultiply
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLinearMultiply(f_in);
+	}
+}
+
+technique DrawLinearTonemap
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLinearTonemap(f_in);
+	}
+}
+
+technique DrawLinearMultiplyTonemap
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLinearMultiplyTonemap(f_in);
+	}
+}
+
+technique DrawPQToExtended
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSPQToExtended(f_in);
+	}
+}
+
+technique DrawPQToScRGB
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSPQToScRGB(f_in);
+	}
+}
+
+technique DrawPQToSDR
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSPQToSDR(f_in);
+	}
+}
+
 technique ConvertUnorm
 {
 	pass
 	{
-		vertex_shader = VSConvertUnorm(id);
+		vertex_shader = VSDefault(v_in);
 		pixel_shader  = PSConvertUnorm(f_in);
 	}
 }
@@ -165,7 +326,7 @@ technique ConvertUnormTonemap
 {
 	pass
 	{
-		vertex_shader = VSConvertUnorm(id);
+		vertex_shader = VSDefault(v_in);
 		pixel_shader  = PSConvertUnormTonemap(f_in);
 	}
 }
@@ -174,7 +335,7 @@ technique ConvertUnormMultiplyTonemap
 {
 	pass
 	{
-		vertex_shader = VSConvertUnorm(id);
+		vertex_shader = VSDefault(v_in);
 		pixel_shader  = PSConvertUnormMultiplyTonemap(f_in);
 	}
 }

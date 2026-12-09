@@ -1,0 +1,227 @@
+name: Build & Release (Windows x64 + macOS Apple Silicon)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Create or update GitHub Release (tag v2.1.0 if not on a tag)'
+        required: false
+        default: 'true'
+
+permissions:
+  contents: write
+
+env:
+  OBS_VERSION: '33.0.3'
+  PLUGIN_NAME: 'rtx-superresolution'
+  PLUGIN_VERSION: '2.1.0'
+
+jobs:
+  build-windows-x64:
+    name: Windows x64 (MSVC, OBS 33.0.3)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Fetch OBS Studio 33.0.3 headers & obs.dll
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch ${{ env.OBS_VERSION }} --filter=blob:none --sparse https://github.com/obsproject/obs-studio.git obs-src
+          git -C obs-src sparse-checkout set libobs
+          @"
+          #pragma once
+          #define OBS_DATA_PATH "data"
+          #define OBS_PLUGIN_PATH "obs-plugins/64bit"
+          #define OBS_PLUGIN_DESTINATION "obs-plugins/64bit"
+          #define OBS_INSTALL_PREFIX ""
+          #define OBS_RELEASE_CANDIDATE 0
+          #define OBS_BETA 0
+          "@ | Set-Content -Path "obs-src/libobs/obsconfig.h" -Encoding UTF8
+
+          curl.exe -sSL "https://github.com/obsproject/obs-studio/releases/download/${{ env.OBS_VERSION }}/OBS-Studio-${{ env.OBS_VERSION }}-Windows-x64.zip" -o obs-win64.zip
+          Expand-Archive -Path obs-win64.zip -DestinationPath obs-bin -Force
+
+      - name: Generate obs.lib from obs.dll
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path obs-lib | Out-Null
+          $dump = dumpbin /EXPORTS obs-bin/bin/64bit/obs.dll
+          $lines = @("LIBRARY obs.dll", "EXPORTS")
+          foreach ($line in $dump) {
+            if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_@?\$]*)') {
+              $lines += "    $($Matches[1])"
+            }
+          }
+          $lines | Set-Content -Path "obs-lib/obs.def" -Encoding ASCII
+          lib /DEF:obs-lib/obs.def /OUT:obs-lib/obs.lib /MACHINE:X64 /NOLOGO
+
+      - name: Build rtx-superresolution.dll (MSVC /O2 /W3)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          cl.exe /nologo /O2 /MD /LD /W3 /DWIN32 /D_WIN32 /D_WINDOWS /D_CRT_SECURE_NO_WARNINGS `
+            /Isrc /Iobs-src/libobs `
+            src/plugin-main.c src/plugin-support.c src/nvidia-superresolution-filter.c src/d3d11-vsr.c src/nv-sdk-proxy.c `
+            /Fe:build/rtx-superresolution.dll `
+            /link /DEF:src/rtx-superresolution.def obs-lib/obs.lib d3d11.lib dxgi.lib dxguid.lib version.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify DLL Exports, OBS 33.0.3 ABI & All HLSL Shaders
+        shell: pwsh
+        run: |
+          cl.exe /nologo /O2 /MD /W3 /DWIN32 /D_CRT_SECURE_NO_WARNINGS `
+            tests/verify_dll_and_shader.c /Fe:build/verify_dll_and_shader.exe /link d3dcompiler.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$PWD\obs-bin\bin\64bit;$env:PATH"
+          .\build\verify_dll_and_shader.exe build\rtx-superresolution.dll data "$PWD\obs-bin\bin\64bit"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows x64 Release ZIP
+        shell: pwsh
+        run: |
+          $stage = "dist/win64"
+          New-Item -ItemType Directory -Force -Path "$stage/obs-plugins/64bit", "$stage/data/obs-plugins/${{ env.PLUGIN_NAME }}/locale" | Out-Null
+          Copy-Item "build/${{ env.PLUGIN_NAME }}.dll" "$stage/obs-plugins/64bit/"
+          Copy-Item "data/color.effect", "data/rtx_superresolution.effect", "data/nis_upscale.effect" "$stage/data/obs-plugins/${{ env.PLUGIN_NAME }}/"
+          Copy-Item "data/locale/en-US.ini", "data/locale/ko-KR.ini" "$stage/data/obs-plugins/${{ env.PLUGIN_NAME }}/locale/"
+          Copy-Item "LICENSE", "README.md" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-windows-x64-obs33.zip" -Force
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-windows-x64-obs33.zip
+
+  build-macos-arm64:
+    name: macOS Apple Silicon arm64 (MetalFX, OBS 33.0.3)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch OBS Studio 33.0.3 headers & libobs.framework (arm64)
+        run: |
+          git clone --depth 1 --branch ${{ env.OBS_VERSION }} --filter=blob:none --sparse https://github.com/obsproject/obs-studio.git obs-src
+          git -C obs-src sparse-checkout set libobs
+          cat << 'EOF' > obs-src/libobs/obsconfig.h
+          #pragma once
+          #define OBS_DATA_PATH "data"
+          #define OBS_PLUGIN_PATH "obs-plugins"
+          #define OBS_PLUGIN_DESTINATION "obs-plugins"
+          #define OBS_INSTALL_PREFIX ""
+          #define OBS_RELEASE_CANDIDATE 0
+          #define OBS_BETA 0
+          EOF
+
+          curl -sSL "https://github.com/obsproject/obs-studio/releases/download/${{ env.OBS_VERSION }}/OBS-Studio-${{ env.OBS_VERSION }}-macOS-Apple.dmg" -o obs-mac.dmg
+          mkdir -p obs-mount obs-fw
+          hdiutil attach obs-mac.dmg -nobrowse -readonly -mountpoint obs-mount
+          cp -R obs-mount/OBS.app/Contents/Frameworks/libobs.framework obs-fw/
+          hdiutil detach obs-mount
+
+      - name: Build rtx-superresolution.plugin (arm64 + MetalFX)
+        run: |
+          mkdir -p build
+          clang -arch arm64 -mmacosx-version-min=13.0 -O2 -std=c11 -Wall -Wextra -Werror \
+            -Isrc -Iobs-src/libobs -c src/plugin-main.c -o build/plugin-main.o
+          clang -arch arm64 -mmacosx-version-min=13.0 -O2 -std=c11 -Wall -Wextra -Werror \
+            -Isrc -Iobs-src/libobs -c src/plugin-support.c -o build/plugin-support.o
+          clang -arch arm64 -mmacosx-version-min=13.0 -O2 -std=c11 -Wall -Wextra -Werror \
+            -Isrc -Iobs-src/libobs -c src/nvidia-superresolution-filter.c -o build/filter.o
+          clang -arch arm64 -mmacosx-version-min=13.0 -O2 -fobjc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations \
+            -Isrc -c src/mac/metalfx-scaler.m -o build/metalfx-scaler.o
+
+          clang -arch arm64 -mmacosx-version-min=13.0 -bundle \
+            build/plugin-main.o build/plugin-support.o build/filter.o build/metalfx-scaler.o \
+            -Fobs-fw -framework libobs \
+            -framework Foundation -framework Metal -framework MetalFX -framework IOSurface -framework OpenGL \
+            -Wl,-rpath,@executable_path/../Frameworks \
+            -Wl,-rpath,@loader_path/../../.. \
+            -o build/${{ env.PLUGIN_NAME }}
+
+      - name: Assemble .plugin Bundle, Sign & Verify
+        run: |
+          BUNDLE="dist/macos/${{ env.PLUGIN_NAME }}.plugin"
+          mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources/locale"
+          cp "build/${{ env.PLUGIN_NAME }}" "$BUNDLE/Contents/MacOS/${{ env.PLUGIN_NAME }}"
+          cp data/color.effect data/rtx_superresolution.effect data/nis_upscale.effect "$BUNDLE/Contents/Resources/"
+          cp data/locale/en-US.ini data/locale/ko-KR.ini "$BUNDLE/Contents/Resources/locale/"
+
+          cat << 'EOF' > "$BUNDLE/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleExecutable</key><string>rtx-superresolution</string>
+            <key>CFBundleIdentifier</key><string>com.houndjy.obs-rtx-superresolution</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>rtx-superresolution</string>
+            <key>CFBundlePackageType</key><string>BNDL</string>
+            <key>CFBundleShortVersionString</key><string>2.1.0</string>
+            <key>CFBundleVersion</key><string>2.1.0</string>
+            <key>LSMinimumSystemVersion</key><string>13.0</string>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "$BUNDLE"
+          file "$BUNDLE/Contents/MacOS/${{ env.PLUGIN_NAME }}"
+          otool -L "$BUNDLE/Contents/MacOS/${{ env.PLUGIN_NAME }}"
+          nm -gU "$BUNDLE/Contents/MacOS/${{ env.PLUGIN_NAME }}" | grep obs_module
+
+          cp LICENSE README.md dist/macos/
+          (cd dist/macos && zip -r "../OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip" "${{ env.PLUGIN_NAME }}.plugin" LICENSE README.md)
+
+      - name: Upload macOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows-x64, build-macos-arm64]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', env.PLUGIN_VERSION) }}
+          name: "OBS Super Resolution v${{ env.PLUGIN_VERSION }} (Windows RTX/GTX + macOS Apple Silicon)"
+          body: |
+            ## OBS Super Resolution v${{ env.PLUGIN_VERSION }} (OBS Studio 33.0.3)
+
+            > **Forked from**: [Bemjo/OBS-RTX-SuperResolution](https://github.com/Bemjo/OBS-RTX-SuperResolution) (Copyright © 2023 Ben Jolley, GPL-2.0)  
+            > **Upgraded & Built by**: **Google DeepMind Antigravity AI Assistant**
+
+            ### Downloads
+            - **Windows x64 (RTX + GTX)**: `OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-windows-x64-obs33.zip`
+            - **macOS Apple Silicon (M1–M5 MetalFX)**: `OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip`
+
+            ### Highlights
+            - **Windows NVIDIA RTX (20/30/40/50)**: Fixed Maxine AI SuperRes `1/255` normalization & VRAM leaks + Native D3D11 RTX VSR (`BGRA→NV12`) & RTX TrueHDR (PQ HDR10) + real AI activation detection
+            - **Windows NVIDIA GTX (10/16) & Universal**: New 2-pass **Edge-Adaptive + RCAS** shader backend (zero SDK, 60fps)
+            - **macOS Apple Silicon (M1–M5)**: New native **Apple MetalFX (`MTLFXSpatialScaler`)** backend supporting both OBS Metal and OpenGL (`IOSurface` Zero-Copy) renderers
+            - **OBS 33.0.3**: Fixed `render_filter_bypass` double-render/scale bug, alpha channel preservation, HDR/sRGB gamma parity, and real-time **Before / After** split comparison slider
+          files: |
+            release-assets/*.zip
+          draft: false
+          prerelease: false

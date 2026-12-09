@@ -1,8 +1,12 @@
-cmake_minimum_required(VERSION 3.16...3.26)
+cmake_minimum_required(VERSION 3.28...3.31)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/bootstrap.cmake" NO_POLICY_SCOPE)
 
-project(${_name} VERSION ${_version})
+if(APPLE)
+  project(${_name} VERSION ${_version} LANGUAGES C OBJC)
+else()
+  project(${_name} VERSION ${_version} LANGUAGES C)
+endif()
 
 option(ENABLE_FRONTEND_API "Use obs-frontend-api for UI functionality" OFF)
 option(ENABLE_QT "Use Qt functionality" OFF)
@@ -16,25 +20,33 @@ add_library(${CMAKE_PROJECT_NAME} MODULE)
 find_package(libobs REQUIRED)
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::libobs)
 
-if(ENABLE_FRONTEND_API)
-  find_package(obs-frontend-api REQUIRED)
-  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::obs-frontend-api)
-endif()
+target_sources(
+  ${CMAKE_PROJECT_NAME}
+  PRIVATE src/plugin-main.c
+          src/nvidia-superresolution-filter.c
+          src/scale-utils.h)
 
-if(ENABLE_QT)
-  find_package(Qt6 COMPONENTS Widgets Core)
-  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Core Qt6::Widgets)
-  target_compile_options(
-    ${CMAKE_PROJECT_NAME} PRIVATE $<$<C_COMPILER_ID:Clang,AppleClang>:-Wno-quoted-include-in-framework-header
-                                  -Wno-comma>)
-  set_target_properties(
+if(WIN32)
+  target_sources(
     ${CMAKE_PROJECT_NAME}
-    PROPERTIES AUTOMOC ON
-               AUTOUIC ON
-               AUTORCC ON)
+    PRIVATE src/d3d11-vsr.c
+            src/d3d11-vsr.h
+            src/nv-sdk-proxy.c
+            src/rtx-superresolution.def)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE d3d11 dxgi dxguid version)
+elseif(APPLE)
+  target_sources(
+    ${CMAKE_PROJECT_NAME}
+    PRIVATE src/mac/metalfx-scaler.h
+            src/mac/metalfx-scaler.m)
+  set_source_files_properties(src/mac/metalfx-scaler.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations")
+  target_link_libraries(
+    ${CMAKE_PROJECT_NAME}
+    PRIVATE "-framework Foundation"
+            "-framework Metal"
+            "-framework MetalFX"
+            "-framework IOSurface"
+            "-framework OpenGL")
 endif()
-
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/nvidia-superresolution-filter.c src/NVVideoEffectsProxy.cpp src/nvCVImageProxy.cpp)
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/include/nvCVImage.h src/include/nvCVImageProxy.h src/include/nvCVStatus.h src/include/nvTransferD3D.h src/include/nvTransferD3D11.h src/include/nvvfx.h src/include/nvVideoEffects.h)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

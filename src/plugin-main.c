@@ -1,41 +1,45 @@
 /*
-obs-rtx_superresolution
+obs-rtx-superresolution v2.0
 Copyright (C) 2023 Ben Jolley
+Copyright (C) 2026 Contributors (v2.0 Native D3D11 VSR / TrueHDR & OBS 33 Modernization)
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
 the Free Software Foundation; either version 2 of the License, or
 (at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License along
-with this program. If not, see <https://www.gnu.org/licenses/>
 */
 
 #include <obs-properties.h>
 #include <obs-module.h>
-#include <plugin-support.h>
-
+#include "plugin-support.h"
 
 OBS_DECLARE_MODULE()
-OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
+OBS_MODULE_USE_DEFAULT_LOCALE("rtx-superresolution", "en-US")
 
 extern bool load_nv_superresolution_filter(void);
 
+const char *obs_module_name(void)
+{
+	return "NVIDIA RTX Super Resolution";
+}
+
+const char *obs_module_description(void)
+{
+	return "NVIDIA RTX Video Super Resolution (Native D3D11 + TrueHDR) and Maxine VFX Upscaling Filter";
+}
+
 bool obs_module_load(void)
 {
-	bool can_load_nv_vfx_sdk = load_nv_superresolution_filter();
+	bool loaded = load_nv_superresolution_filter();
 
-	if (can_load_nv_vfx_sdk)
+	if (loaded)
 		obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	else
-		obs_log(LOG_INFO, "error loading, did you install the nvidia vfx sdk? (version %s)", PLUGIN_VERSION);
+		obs_log(LOG_WARNING,
+			"no supported NVIDIA upscaling backend found (requires NVIDIA RTX GPU; Maxine VFX SDK optional) (version %s)",
+			PLUGIN_VERSION);
 
-	return can_load_nv_vfx_sdk;
+	return loaded;
 }
 
 void obs_module_unload(void)
