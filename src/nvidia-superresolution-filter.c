@@ -1969,8 +1969,13 @@ static void *nv_superres_filter_create(obs_data_t *settings, obs_source_t *conte
 	char *fx_err = NULL;
 	char *fx16_err = NULL;
 
+	if (!effect_path) {
+		error("obs_module_file('rtx_superresolution.effect') returned NULL — check plugin data/Resources directory");
+	}
+
 	obs_enter_graphics();
-	filter->effect = gs_effect_create_from_file(effect_path, &load_err);
+	if (effect_path)
+		filter->effect = gs_effect_create_from_file(effect_path, &load_err);
 	if (nis_path)
 		filter->nis_effect = gs_effect_create_from_file(nis_path, &nis_err);
 	if (fx_path)
@@ -2595,7 +2600,8 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 	obs_property_t *p_war = obs_properties_add_text(ppts, S_INVALID_WARNING_AR, TEXT_INVALID_WARNING_AR, OBS_TEXT_INFO);
 	obs_property_text_set_info_type(p_war, OBS_TEXT_INFO_WARNING);
 
-	update_validation_messages(ppts, filter, filter->type, filter->apply_ar);
+	if (filter)
+		update_validation_messages(ppts, filter, filter->type, filter->apply_ar);
 	return ppts;
 }
 

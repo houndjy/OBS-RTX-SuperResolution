@@ -290,6 +290,22 @@ int main(int argc, char **argv)
 		CHECK(color_src && fx_src && nis_src && fsrcnnx_src && fsrcnnx16_src,
 		      "Read color, rtx_superresolution, nis_upscale, fsrcnnx_upscale, fsrcnnx16_upscale .effect");
 
+		/* Guard against C-style (float)/(int) casts which break macOS OpenGL GLSL 330 */
+		const struct { const char *name; const char *src; } glsl_checks[] = {
+			{"color.effect", color_src},
+			{"rtx_superresolution.effect", fx_src},
+			{"nis_upscale.effect", nis_src},
+			{"fsrcnnx_upscale.effect", fsrcnnx_src},
+			{"fsrcnnx16_upscale.effect", fsrcnnx16_src},
+		};
+		for (size_t i = 0; i < sizeof(glsl_checks) / sizeof(glsl_checks[0]); ++i) {
+			bool has_ccast = glsl_checks[i].src &&
+					 (strstr(glsl_checks[i].src, "(float)") != NULL ||
+					  strstr(glsl_checks[i].src, "(int)") != NULL);
+			CHECK(!has_ccast, "GLSL 330 check: %s has zero C-style (float)/(int) casts",
+			      glsl_checks[i].name);
+		}
+
 		if (color_src && fx_src) {
 			size_t hcap = strlen(color_src) + 2048;
 			char *hdr = (char *)malloc(hcap);

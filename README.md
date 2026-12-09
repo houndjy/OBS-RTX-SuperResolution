@@ -42,16 +42,17 @@
 4. **Native D3D11 RTX VSR / TrueHDR**을 사용하려면 **NVIDIA 앱 → 시스템 → 비디오**에서 *초고해상도(Super Resolution)* 및 *HDR*을 켜고 OBS를 재시작하세요.
 
 ### macOS Apple Silicon (M1 / M2 / M3 / M4 / M5, OBS Studio 33 arm64)
-1. `OBS-RTX-SuperResolution-*-macos-arm64-obs33.zip` 압축 해제
-2. `rtx-superresolution.plugin` 번들을 아래 경로에 복사:
-   ```bash
-   ~/Library/Application Support/obs-studio/plugins/
-   ```
-3. 미서명(ad-hoc) 오픈소스 빌드이므로 최초 1회 macOS Gatekeeper 격리 속성을 해제해 주세요:
+#### 방법 1: `.pkg` 설치 파일 사용 (권장 — 터미널 명령어 불필요)
+1. `OBS-RTX-SuperResolution-*-macos-arm64-obs33.pkg` 다운로드
+2. 미서명 오픈소스 설치 파일이므로 **파일 우클릭 → 열기** *(macOS Sequoia 15+에서는 실패 창 닫기 후 `시스템 설정 → 개인정보 보호 및 보안 → 그래도 열기`)*로 설치 마법사를 실행하세요.
+3. 설치가 끝나면 `/Library/Application Support/obs-studio/plugins/`에 자동 설치되며(기존 수동 설치 구버전도 자동 정리), 터미널 명령어 없이 OBS를 실행해 **필터 → `Super Resolution (RTX / GTX / Apple Silicon)`**을 바로 사용할 수 있습니다.
+
+#### 방법 2: `.zip` 수동 설치
+1. `OBS-RTX-SuperResolution-*-macos-arm64-obs33.zip` 압축 해제 후 `rtx-superresolution.plugin`을 `~/Library/Application Support/obs-studio/plugins/`에 복사
+2. 최초 1회 격리 속성 해제:
    ```bash
    xattr -dr com.apple.quarantine "~/Library/Application Support/obs-studio/plugins/rtx-superresolution.plugin"
    ```
-4. OBS를 실행하고 소스의 **필터 → `Super Resolution (RTX / GTX / Apple Silicon)`**을 추가하면 **Apple MetalFX**가 자동으로 기본 선택됩니다.
 
 ---
 

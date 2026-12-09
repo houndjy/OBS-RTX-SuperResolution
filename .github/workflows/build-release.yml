@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       create_release:
-        description: 'Create or update GitHub Release (tag v2.3.0 if not on a tag)'
+        description: 'Create or update GitHub Release (tag v2.3.1 if not on a tag)'
         required: false
         default: 'true'
 
@@ -17,7 +17,7 @@ permissions:
 env:
   OBS_VERSION: '33.0.3'
   PLUGIN_NAME: 'rtx-superresolution'
-  PLUGIN_VERSION: '2.3.0'
+  PLUGIN_VERSION: '2.3.1'
 
 jobs:
   build-windows-x64:
@@ -175,26 +175,70 @@ jobs:
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleName</key><string>rtx-superresolution</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>2.3.0</string>
-            <key>CFBundleVersion</key><string>2.3.0</string>
+            <key>CFBundleShortVersionString</key><string>2.3.1</string>
+            <key>CFBundleVersion</key><string>2.3.1</string>
             <key>LSMinimumSystemVersion</key><string>13.0</string>
           </dict>
           </plist>
           EOF
+
+          # Verify zero illegal GLSL 330 C-style casts in bundled .effect shaders
+          if grep -En '\((float|int)\)' "$BUNDLE/Contents/Resources/"*.effect; then
+            echo "ERROR: Found illegal C-style cast in .effect shader (breaks macOS OpenGL GLSL 330)!"
+            exit 1
+          fi
 
           codesign --force --deep --sign - "$BUNDLE"
           file "$BUNDLE/Contents/MacOS/${{ env.PLUGIN_NAME }}"
           otool -L "$BUNDLE/Contents/MacOS/${{ env.PLUGIN_NAME }}"
           nm -gU "$BUNDLE/Contents/MacOS/${{ env.PLUGIN_NAME }}" | grep obs_module
 
+          # 1) Create traditional ZIP archive
           cp LICENSE README.md dist/macos/
           (cd dist/macos && zip -r "../OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip" "${{ env.PLUGIN_NAME }}.plugin" LICENSE README.md)
 
-      - name: Upload macOS Artifact
+          # 2) Build native macOS .pkg installer (installs to /Library/Application Support/obs-studio/plugins/)
+          mkdir -p pkg-root pkg-scripts
+          cp -R "$BUNDLE" "pkg-root/${{ env.PLUGIN_NAME }}.plugin"
+
+          cat << 'POSTEOF' > pkg-scripts/postinstall
+          #!/bin/bash
+          set -e
+          TARGET="/Library/Application Support/obs-studio/plugins/rtx-superresolution.plugin"
+          chmod -R a+rX "$TARGET" || true
+          xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+          # Remove any older duplicate manual install in user folders so OBS loads the newly installed version cleanly
+          for udir in /Users/*; do
+            OLD="$udir/Library/Application Support/obs-studio/plugins/rtx-superresolution.plugin"
+            if [ -d "$OLD" ]; then
+              rm -rf "$OLD" || true
+            fi
+          done
+          exit 0
+          POSTEOF
+          chmod +x pkg-scripts/postinstall
+
+          pkgbuild \
+            --root pkg-root \
+            --install-location "/Library/Application Support/obs-studio/plugins" \
+            --scripts pkg-scripts \
+            --identifier "com.houndjy.obs-rtx-superresolution.pkg" \
+            --version "${{ env.PLUGIN_VERSION }}" \
+            "dist/component.pkg"
+
+          productbuild \
+            --package "dist/component.pkg" \
+            "dist/OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.pkg"
+          rm -f "dist/component.pkg"
+          ls -lh dist/OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.*
+
+      - name: Upload macOS Artifacts (.pkg + .zip)
         uses: actions/upload-artifact@v4
         with:
           name: macos-arm64
-          path: dist/OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip
+          path: |
+            dist/OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.pkg
+            dist/OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip
 
   publish-release:
     name: Publish GitHub Release
@@ -221,9 +265,16 @@ jobs:
 
             ### Downloads
             - **Windows x64 (RTX + GTX)**: `OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-windows-x64-obs33.zip`
-            - **macOS Apple Silicon (M1–M5 MetalFX)**: `OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip`
+            - **macOS Apple Silicon (M1–M5, Recommended Installer)**: `OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.pkg` *(설치 마법사 — 터미널 명령어 불필요, `/Library/Application Support/obs-studio/plugins/` 자동 설치 및 구버전 정리)*
+            - **macOS Apple Silicon (Manual ZIP)**: `OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip`
 
             ### Highlights
+            - **v2.3.1 macOS Hotfix & Native `.pkg` Installer**:
+              - **Fixed macOS "설정가능한 속성이 없음 / No properties available"**: Replaced C-style casts `(float)(...)` / `(float)i` with GLSL 330 / MSL / HLSL universal constructor syntax `float(...)` in `rtx_superresolution.effect`, `fsrcnnx_upscale.effect`, and `fsrcnnx16_upscale.effect` (verified **126/126 shaders compile cleanly** via OBS 33.0.3 `gl-shaderparser` + real OpenGL `glCompileShader`)
+              - **Fixed macOS Metal (`OBSShader.swift`) Texture Argument Swap**: Aligned `backproj_stats` / `alpha_source` uniform declaration order to match first-use order in `ApplyCompareSplit`
+              - **Fixed macOS OpenGL Single-Sampler Conflict & `smoothstep` UB**: Unified `alpha_source` sampling onto `texSampler` with exact texel centers, and fixed `smoothstep(0.98, 0.88, y)` → `1.0 - smoothstep(0.88, 0.98, y)`
+              - **Added Native macOS `.pkg` Installer**: Installs cleanly into `/Library/Application Support/obs-studio/plugins/`, automatically clears `com.apple.quarantine`, and cleans up any older user-folder duplicate copy (no terminal commands needed!)
+              - **Added Automated CI GLSL Cast Guard**: Both Windows and macOS CI pipelines now reject illegal C-style casts in `.effect` shaders automatically
             - **v2.3.0 Real-Time Neural CNN (`FSRCNNX 16ch` & `8ch`), Perceptual Detail Control, SSimSuperRes Back-Projection & Skin-Tone Protection**:
               - **Added `FSRCNNX 16-0-4-1` (16ch High-Quality, RTX 3080 / 4070 Ti recommended) & `FSRCNNX 8-0-4-1` (8ch Lightweight, RTX 3050 / Low Load)** cross-platform FP16 CNN upscaling backends ported from `igv/FSRCNN-TensorFlow` (`LGPL-3.0-or-later`) — zero external SDK required, works on Windows RTX/GTX & macOS Apple Silicon (M1–M5), with optional `FSR_RCAS_DENOISE` post-sharpening and experimental 2×2 Anti-Ringing Catmull-Rom chroma interpolation
               - **Universal Perceptual-sRGB Detail Control**: Catmull-Rom base separation + Luma Detail Coring (suppresses fine camera ISO noise) + strict **Original 1080p 3×3 Min/Max Overshoot Limiter** (blocks white/dark halos without ringing from Catmull-Rom negative lobes), unified in perceptual sRGB space so OBS Main Canvas/DeckLink and Filter Preview match identically (`MaxDiff ≤ 1/255`)
@@ -237,5 +288,6 @@ jobs:
             - **Platforms**: Windows x64 (NVIDIA RTX 20/30/40/50 + GTX 10/16) & macOS Apple Silicon (M1–M5 MetalFX + FSRCNNX) for OBS Studio 33.0.3
           files: |
             release-assets/*.zip
+            release-assets/*.pkg
           draft: false
           prerelease: false

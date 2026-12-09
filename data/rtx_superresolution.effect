@@ -7,8 +7,8 @@
 uniform float4x4 ViewProj;
 uniform texture2d image;
 uniform texture2d image_upscaled;
-uniform texture2d alpha_source;
 uniform texture2d backproj_stats;
+uniform texture2d alpha_source;
 uniform float2 src_size;
 uniform float2 inv_src_size;
 uniform float multiplier;
@@ -110,14 +110,14 @@ float ComputeSkinMask(float3 rgb_perc)
 	float cb = -0.1145721 * c.r - 0.3854279 * c.g + 0.5 * c.b;
 	float cr =  0.5 * c.r - 0.4541529 * c.g - 0.0458471 * c.b;
 
-	float dcb = cb - (-0.072);
+	float dcb = cb + 0.072;
 	float dcr = cr - 0.095;
 	/* Rotated ellipse axes: saturation axis (-0.60, +0.80), hue axis (+0.80, +0.60) */
 	float u = -0.60 * dcb + 0.80 * dcr;
 	float v =  0.80 * dcb + 0.60 * dcr;
 	float dist = sqrt((u / 0.060) * (u / 0.060) + (v / 0.036) * (v / 0.036));
 	float chroma_mask = 1.0 - smoothstep(0.65, 1.15, dist);
-	float luma_gate = smoothstep(0.10, 0.22, y) * smoothstep(0.98, 0.88, y);
+	float luma_gate = smoothstep(0.10, 0.22, y) * (1.0 - smoothstep(0.88, 0.98, y));
 	return saturate(chroma_mask * luma_gate);
 }
 
@@ -172,12 +172,12 @@ void SampleOrigCatmullRomAndMinMax3x3(float2 uv, float orig_multiplier, bool in_
 	for (int j = 0; j < 4; ++j) {
 		float w_row = (j == 0) ? wy.x : ((j == 1) ? wy.y : ((j == 2) ? wy.z : wy.w));
 		float3 row_perc = float3(0.0, 0.0, 0.0);
-		float v_coord = (base_px.y + (float)(j - 1) + 0.5) * inv_src_size.y;
+		float v_coord = (base_px.y + float(j - 1) + 0.5) * inv_src_size.y;
 
 		for (int i = 0; i < 4; ++i) {
 			float w_col = (i == 0) ? wx.x : ((i == 1) ? wx.y : ((i == 2) ? wx.z : wx.w));
-			float u_coord = (base_px.x + (float)(i - 1) + 0.5) * inv_src_size.x;
-			float4 tap = alpha_source.Sample(pointSampler, float2(u_coord, v_coord));
+			float u_coord = (base_px.x + float(i - 1) + 0.5) * inv_src_size.x;
+			float4 tap = alpha_source.Sample(texSampler, float2(u_coord, v_coord));
 			float3 tap_rgb = ((tap.a > 0.001) ? (tap.rgb / tap.a) : tap.rgb) * orig_multiplier;
 			float3 tap_perc = ToPerceptual(tap_rgb, in_linear);
 			row_perc += tap_perc * w_col;
@@ -265,7 +265,8 @@ float4 ApplyCompareSplit(float2 uv, float4 upscaled_rgba, float orig_multiplier,
 
 	/* Diagnostic Mode 3: YCbCr Skin-Tone Protection Mask Preview */
 	if (diag_mode >= 2.5) {
-		float4 orig_s = alpha_source.Sample(pointSampler, uv);
+		float2 snap_uv = (floor(uv * src_size) + float2(0.5, 0.5)) * inv_src_size;
+		float4 orig_s = alpha_source.Sample(texSampler, snap_uv);
 		float3 orig_s_rgb = ((orig_s.a > 0.001) ? (orig_s.rgb / orig_s.a) : orig_s.rgb) * orig_multiplier;
 		float3 orig_s_perc = ToPerceptual(orig_s_rgb, in_linear);
 		float sm = ComputeSkinMask(orig_s_perc);
@@ -487,7 +488,7 @@ float4 PSBackProjStats(FragData f_in) : TARGET
 		for (int i = -1; i <= 1; ++i) {
 			float wx = (i == 0) ? 0.5 : 0.25;
 			float w = wx * wy;
-			float2 lh = image.Sample(pointSampler, f_in.uv + float2((float)i, (float)j) * inv_src_size).rg;
+			float2 lh = image.Sample(pointSampler, f_in.uv + float2(float(i), float(j)) * inv_src_size).rg;
 			if (i == 0 && j == 0)
 				c_lh = lh;
 			mu_l  += w * lh.x;
