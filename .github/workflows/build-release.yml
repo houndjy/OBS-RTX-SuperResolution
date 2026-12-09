@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       create_release:
-        description: 'Create or update GitHub Release (tag v2.1.0 if not on a tag)'
+        description: 'Create or update GitHub Release (tag v2.1.1 if not on a tag)'
         required: false
         default: 'true'
 
@@ -17,7 +17,7 @@ permissions:
 env:
   OBS_VERSION: '33.0.3'
   PLUGIN_NAME: 'rtx-superresolution'
-  PLUGIN_VERSION: '2.1.0'
+  PLUGIN_VERSION: '2.1.1'
 
 jobs:
   build-windows-x64:
@@ -175,8 +175,8 @@ jobs:
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleName</key><string>rtx-superresolution</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>2.1.0</string>
-            <key>CFBundleVersion</key><string>2.1.0</string>
+            <key>CFBundleShortVersionString</key><string>2.1.1</string>
+            <key>CFBundleVersion</key><string>2.1.1</string>
             <key>LSMinimumSystemVersion</key><string>13.0</string>
           </dict>
           </plist>
@@ -224,6 +224,7 @@ jobs:
             - **macOS Apple Silicon (M1–M5 MetalFX)**: `OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip`
 
             ### Highlights
+            - **v2.1.1 Color / Gamma Fix**: Fixed missing `gs_enable_framebuffer_srgb(true)` in filter output (which caused gamma 2.2 darkening), added `DrawDirectSrgb` for OBS Filter Preview & non-sRGB targets, and fixed Passthrough (`None`) color-space & `OBS_SOURCE_SRGB` forwarding
             - **Windows NVIDIA RTX (20/30/40/50)**: Fixed Maxine AI SuperRes `1/255` normalization & VRAM leaks + Native D3D11 RTX VSR (`BGRA→NV12`) & RTX TrueHDR (PQ HDR10) + real AI activation detection
             - **Windows NVIDIA GTX (10/16) & Universal**: New 2-pass **Edge-Adaptive + RCAS** shader backend (zero SDK, 60fps)
             - **macOS Apple Silicon (M1–M5)**: New native **Apple MetalFX (`MTLFXSpatialScaler`)** backend supporting both OBS Metal and OpenGL (`IOSurface` Zero-Copy) renderers

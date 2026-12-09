@@ -1047,14 +1047,22 @@ static bool draw_superresolution(struct nv_superresolution_data *filter)
 		return false;
 
 	const enum gs_color_space current_space = gs_get_color_space();
-	float multiplier = 1.0f;
-	const char *technique = select_draw_technique(filter, current_space, &multiplier);
+	const bool caller_linear_srgb = gs_get_linear_srgb();
+	const bool direct_srgb_out = (current_space == GS_CS_SRGB && !caller_linear_srgb &&
+				      filter->out_tex_kind == OUT_TEX_UNORM_SRGB);
 
-	const bool prev_linear_srgb = gs_set_linear_srgb(true);
+	float multiplier = 1.0f;
+	const char *technique = direct_srgb_out
+					? "DrawDirectSrgb"
+					: select_draw_technique(filter, current_space, &multiplier);
+
+	const bool prev_fb_srgb = gs_framebuffer_srgb_enabled();
+	const bool prev_linear_srgb = gs_set_linear_srgb(!direct_srgb_out);
+	gs_enable_framebuffer_srgb(!direct_srgb_out);
 
 	gs_texture_t *orig_tex = gs_texrender_get_texture(filter->render);
 	gs_effect_set_texture(filter->upscaled_param, final_tex);
-	if (filter->space == GS_CS_SRGB) {
+	if (!direct_srgb_out && filter->space == GS_CS_SRGB) {
 		gs_effect_set_texture_srgb(filter->alpha_source_param, orig_tex);
 	} else {
 		gs_effect_set_texture(filter->alpha_source_param, orig_tex);
@@ -1072,8 +1080,33 @@ static bool draw_superresolution(struct nv_superresolution_data *filter)
 	}
 
 	gs_blend_state_pop();
+	gs_enable_framebuffer_srgb(prev_fb_srgb);
 	gs_set_linear_srgb(prev_linear_srgb);
 	return true;
+}
+
+static void skip_video_filter_preserve_srgb(struct nv_superresolution_data *filter)
+{
+	obs_source_t *target = obs_filter_get_target(filter->context);
+	obs_source_t *parent = obs_filter_get_parent(filter->context);
+	bool disable_srgb = false;
+
+	if (target && target == parent) {
+		const uint32_t pflags = obs_source_get_output_flags(parent);
+		const bool custom_draw = (pflags & OBS_SOURCE_CUSTOM_DRAW) != 0;
+		const bool async = (pflags & OBS_SOURCE_ASYNC) != 0;
+		const bool srgb_aware = (pflags & OBS_SOURCE_SRGB) != 0;
+		if (!custom_draw && !async && !srgb_aware)
+			disable_srgb = true;
+	}
+
+	if (disable_srgb) {
+		const bool prev_srgb = gs_set_linear_srgb(false);
+		obs_source_skip_video_filter(filter->context);
+		gs_set_linear_srgb(prev_srgb);
+	} else {
+		obs_source_skip_video_filter(filter->context);
+	}
 }
 
 static void render_source_to_render_tex(struct nv_superresolution_data *filter,
@@ -1094,7 +1127,7 @@ static void render_source_to_render_tex(struct nv_superresolution_data *filter,
 
 	gs_texrender_reset(filter->render);
 	gs_blend_state_push();
-	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+	gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 
 	if (gs_texrender_begin_with_color_space(filter->render, filter->width, filter->height, source_space)) {
 		struct vec4 clear_color;
@@ -1102,10 +1135,18 @@ static void render_source_to_render_tex(struct nv_superresolution_data *filter,
 		gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
 		gs_ortho(0.0f, (float)filter->width, 0.0f, (float)filter->height, -100.0f, 100.0f);
 
-		if (target == parent && !custom_draw && !async)
-			obs_source_default_render(target);
-		else
+		if (target == parent && !custom_draw && !async) {
+			const bool srgb_aware = (target_flags & OBS_SOURCE_SRGB) != 0;
+			if (!srgb_aware) {
+				const bool prev_srgb = gs_set_linear_srgb(false);
+				obs_source_default_render(target);
+				gs_set_linear_srgb(prev_srgb);
+			} else {
+				obs_source_default_render(target);
+			}
+		} else {
 			obs_source_video_render(target);
+		}
 
 		gs_texrender_end(filter->render);
 
@@ -1484,7 +1525,7 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 	struct nv_superresolution_data *filter = (struct nv_superresolution_data *)data;
 
 	if (rtx_atomic_get(&filter->processing_stopped)) {
-		obs_source_skip_video_filter(filter->context);
+		skip_video_filter_preserve_srgb(filter);
 		return;
 	}
 
@@ -1492,12 +1533,12 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 	obs_source_t *const parent = obs_filter_get_parent(filter->context);
 
 	if (!filter->is_target_valid || !target || !parent) {
-		obs_source_skip_video_filter(filter->context);
+		skip_video_filter_preserve_srgb(filter);
 		return;
 	}
 
 	if (filter->type == S_TYPE_NONE && !filter->apply_ar) {
-		obs_source_skip_video_filter(filter->context);
+		skip_video_filter_preserve_srgb(filter);
 		return;
 	}
 
@@ -1523,7 +1564,7 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 #endif
 
 	if (!initialize_fx(filter)) {
-		obs_source_skip_video_filter(filter->context);
+		skip_video_filter_preserve_srgb(filter);
 		return;
 	}
 
@@ -1539,7 +1580,7 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 	if (filter->space != source_space || !filter->are_images_allocated) {
 		filter->space = source_space;
 		if (!init_all_resources(filter)) {
-			obs_source_skip_video_filter(filter->context);
+			skip_video_filter_preserve_srgb(filter);
 			return;
 		}
 	}
@@ -1547,18 +1588,18 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 #ifdef _WIN32
 	if (g_nvvfx_loaded) {
 		if (filter->ar_handle && filter->reload_ar_fx && !load_ar_fx(filter)) {
-			obs_source_skip_video_filter(filter->context);
+			skip_video_filter_preserve_srgb(filter);
 			return;
 		}
 		if (filter->sr_handle && filter->reload_sr_fx && !load_sr_fx(filter)) {
-			obs_source_skip_video_filter(filter->context);
+			skip_video_filter_preserve_srgb(filter);
 			return;
 		}
 	}
 #endif
 
 	if (!filter->render) {
-		obs_source_skip_video_filter(filter->context);
+		skip_video_filter_preserve_srgb(filter);
 		return;
 	}
 
@@ -1595,10 +1636,10 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 			filter->processed_frame = true;
 			draw_superresolution(filter);
 		} else {
-			obs_source_skip_video_filter(filter->context);
+			skip_video_filter_preserve_srgb(filter);
 		}
 	} else {
-		obs_source_skip_video_filter(filter->context);
+		skip_video_filter_preserve_srgb(filter);
 	}
 }
 
@@ -1606,9 +1647,15 @@ static enum gs_color_space nv_superres_filter_get_color_space(void *data, size_t
 							      const enum gs_color_space *preferred_spaces)
 {
 	struct nv_superresolution_data *const filter = (struct nv_superresolution_data *)data;
+	obs_source_t *target = obs_filter_get_target(filter->context);
 
-	if (filter->type == S_TYPE_D3D11_VSR && filter->enable_truehdr && g_d3d11_truehdr_supported &&
-	    filter->is_target_valid && !rtx_atomic_get(&filter->processing_stopped)) {
+	/* Transparent passthrough: report exact target color space so OBS color pipeline is untouched */
+	if ((filter->type == S_TYPE_NONE && !filter->apply_ar) || !filter->is_target_valid ||
+	    rtx_atomic_get(&filter->processing_stopped)) {
+		return target ? obs_source_get_color_space(target, count, preferred_spaces) : GS_CS_SRGB;
+	}
+
+	if (filter->type == S_TYPE_D3D11_VSR && filter->enable_truehdr && g_d3d11_truehdr_supported) {
 		for (size_t i = 0; i < count; ++i) {
 			if (preferred_spaces[i] == GS_CS_709_EXTENDED ||
 			    preferred_spaces[i] == GS_CS_709_SCRGB) {
@@ -1624,7 +1671,6 @@ static enum gs_color_space nv_superres_filter_get_color_space(void *data, size_t
 		GS_CS_709_EXTENDED,
 		GS_CS_709_SCRGB,
 	};
-	obs_source_t *target = obs_filter_get_target(filter->context);
 	const enum gs_color_space source_space =
 		target ? obs_source_get_color_space(target, OBS_COUNTOF(potential_spaces), potential_spaces)
 		       : GS_CS_SRGB;

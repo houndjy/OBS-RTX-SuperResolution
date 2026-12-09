@@ -309,6 +309,7 @@ int main(int argc, char **argv)
 			const struct { const char *entry; const char *target; } shaders[] = {
 				{"VSDefault", "vs_5_0"},
 				{"PSImage", "ps_5_0"},
+				{"PSImageDirectSrgb", "ps_5_0"},
 				{"PSImageMultiply", "ps_5_0"},
 				{"PSImageTonemap", "ps_5_0"},
 				{"PSImageMultiplyTonemap", "ps_5_0"},

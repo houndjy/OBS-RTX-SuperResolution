@@ -49,6 +49,13 @@ float4 SampleUpscaledSrgbToLinear(float2 uv)
 	return float4(rgb * a, a);
 }
 
+float4 SampleUpscaledDirectSrgb(float2 uv)
+{
+	float3 rgb = saturate(image_upscaled.Sample(texSampler, uv).rgb);
+	float a = SampleAlpha(uv);
+	return float4(rgb * a, a);
+}
+
 float4 SampleUpscaledLinear(float2 uv)
 {
 	float3 rgb = image_upscaled.Sample(texSampler, uv).rgb;
@@ -87,6 +94,11 @@ float4 ApplyCompareSplit(float2 uv, float4 upscaled_rgba, float orig_multiplier)
 float4 PSImage(FragData f_in) : TARGET
 {
 	return ApplyCompareSplit(f_in.uv, SampleUpscaledSrgbToLinear(f_in.uv), 1.0);
+}
+
+float4 PSImageDirectSrgb(FragData f_in) : TARGET
+{
+	return ApplyCompareSplit(f_in.uv, SampleUpscaledDirectSrgb(f_in.uv), 1.0);
 }
 
 float4 PSImageMultiply(FragData f_in) : TARGET
@@ -220,6 +232,15 @@ technique Draw
 	{
 		vertex_shader = VSDefault(v_in);
 		pixel_shader  = PSImage(f_in);
+	}
+}
+
+technique DrawDirectSrgb
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSImageDirectSrgb(f_in);
 	}
 }
 

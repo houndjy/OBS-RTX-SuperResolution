@@ -33,7 +33,7 @@
   },
   "name": "rtx-superresolution",
   "displayName": "OBS RTX Super Resolution",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "author": "Ben Jolley (v2.0 Modernization)",
   "website": "https://github.com/Bemjo/OBS-RTX-SuperResolution",
   "email": "",
