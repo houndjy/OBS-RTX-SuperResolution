@@ -78,6 +78,8 @@ jobs:
       - name: Verify DLL Exports, OBS 33.0.3 ABI & All HLSL Shaders
         shell: pwsh
         run: |
+          dumpbin /DEPENDENTS build\rtx-superresolution.dll
+          dumpbin /EXPORTS build\rtx-superresolution.dll
           cl.exe /nologo /O2 /MD /W3 /DWIN32 /D_CRT_SECURE_NO_WARNINGS `
             tests/verify_dll_and_shader.c /Fe:build/verify_dll_and_shader.exe /link d3dcompiler.lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -129,15 +131,20 @@ jobs:
           cp -R obs-mount/OBS.app/Contents/Frameworks/libobs.framework obs-fw/
           hdiutil detach obs-mount
 
+      - name: Install SIMDe headers for arm64 libobs
+        run: |
+          brew install simde
+
       - name: Build rtx-superresolution.plugin (arm64 + MetalFX)
         run: |
           mkdir -p build
+          SIMDE_INC="$(brew --prefix simde)/include"
           clang -arch arm64 -mmacosx-version-min=13.0 -O2 -std=c11 -Wall -Wextra -Werror \
-            -Isrc -Iobs-src/libobs -c src/plugin-main.c -o build/plugin-main.o
+            -Isrc -Iobs-src/libobs -I"$SIMDE_INC" -c src/plugin-main.c -o build/plugin-main.o
           clang -arch arm64 -mmacosx-version-min=13.0 -O2 -std=c11 -Wall -Wextra -Werror \
-            -Isrc -Iobs-src/libobs -c src/plugin-support.c -o build/plugin-support.o
+            -Isrc -Iobs-src/libobs -I"$SIMDE_INC" -c src/plugin-support.c -o build/plugin-support.o
           clang -arch arm64 -mmacosx-version-min=13.0 -O2 -std=c11 -Wall -Wextra -Werror \
-            -Isrc -Iobs-src/libobs -c src/nvidia-superresolution-filter.c -o build/filter.o
+            -Isrc -Iobs-src/libobs -I"$SIMDE_INC" -c src/nvidia-superresolution-filter.c -o build/filter.o
           clang -arch arm64 -mmacosx-version-min=13.0 -O2 -fobjc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations \
             -Isrc -c src/mac/metalfx-scaler.m -o build/metalfx-scaler.o
 

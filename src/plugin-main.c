@@ -20,12 +20,12 @@ extern bool load_nv_superresolution_filter(void);
 
 const char *obs_module_name(void)
 {
-	return "NVIDIA RTX Super Resolution";
+	return "OBS Super Resolution (RTX / GTX / Apple Silicon)";
 }
 
 const char *obs_module_description(void)
 {
-	return "NVIDIA RTX Video Super Resolution (Native D3D11 + TrueHDR) and Maxine VFX Upscaling Filter";
+	return "Super Resolution filter for Windows NVIDIA RTX/GTX (Maxine AI, Native D3D11 VSR+TrueHDR, Edge-Adaptive+RCAS) and macOS Apple Silicon (MetalFX)";
 }
 
 bool obs_module_load(void)
