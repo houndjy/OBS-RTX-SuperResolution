@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       create_release:
-        description: 'Create or update GitHub Release (tag v2.4.0 if not on a tag)'
+        description: 'Create or update GitHub Release (tag v2.5.0 if not on a tag)'
         required: false
         default: 'true'
 
@@ -17,7 +17,7 @@ permissions:
 env:
   OBS_VERSION: '33.0.3'
   PLUGIN_NAME: 'rtx-superresolution'
-  PLUGIN_VERSION: '2.4.0'
+  PLUGIN_VERSION: '2.5.0'
 
 jobs:
   build-windows-x64:
@@ -175,8 +175,8 @@ jobs:
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleName</key><string>rtx-superresolution</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>2.4.0</string>
-            <key>CFBundleVersion</key><string>2.4.0</string>
+            <key>CFBundleShortVersionString</key><string>2.5.0</string>
+            <key>CFBundleVersion</key><string>2.5.0</string>
             <key>LSMinimumSystemVersion</key><string>13.0</string>
           </dict>
           </plist>
@@ -269,6 +269,12 @@ jobs:
             - **macOS Apple Silicon (Manual ZIP)**: `OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip`
 
             ### Highlights
+            - **v2.5.0 Simplified Broadcast UI, Performance-Ranked Engines & 4K Shader Optimization**:
+              - **Simplified 2-Tier OBS Filter Menu (7 Essential Controls + 3 Collapsible Advanced Groups)**: Default view shows only Preset, Engine, Output Scale, Sharpness, Skin-Tone Protection, Before/After Split, and `Show Advanced Tuning Controls` (default OFF). Hiding advanced groups never disables active preset values, and all existing user settings remain 100% backward-compatible.
+              - **Performance-Ranked Engine Dropdown (macOS Separate)**: Ordered from highest reconstruction quality to lightest (`ArtCNN C4F16` → `FSRCNNX 16ch` → `Maxine AI` → `RTX VSR` → `FSRCNNX 8ch` → `Maxine Up` → `NIS+RCAS` → `None`), with `[macOS Only] Apple MetalFX` cleanly separated at the top on Apple Silicon.
+              - **4K Composite & Enhance GPU Optimization (Windows + macOS)**:
+                - Replaced 4K 16-tap Catmull-Rom + 3×3 min/max search with **1080p exact 3×3 `OrigBounds3x3` pre-pass** (1/4 pixels) + **5-tap fast bilinear Catmull-Rom** at 4K (6 fetches vs 16 fetches, `-62.5%` 4K texture traffic).
+                - Added **Fused `UniversalEnhance` zero-RT fast-path** when `BackProj == 0` (eliminates 1 full 4K 33 MB render target + 4K write/read roundtrip with bit-identical output).
             - **v2.4.0 Live-Action Camera Edition (`ArtCNN C4F16`, Pre-Denoise, Universal 2-Radius RCAS + Clarity, 0–200% Detail Boost & One-Click Presets)**:
               - **Added `ArtCNN C4F16` Neural Upscaler Backend** (`data/artcnn_c4f16_upscale.effect`, ported from `Artoriuz/ArtCNN`, **MIT License**) — 16-channel 26-pass CNN with fused long-skip connection and row-major Depth-To-Space; verified **`+4.43 dB` PSNR over Bilinear** with zero skin-tone drift (`2.84 ms` @ 4K on RTX 3080), zero external SDK required on Windows & macOS
               - **Camera Edge-Preserving Pre-Denoise (`0–100%`)**: Lightweight 3×3 bilateral pre-pass at source resolution (`0.10 ms` @ 1080p on RTX 3080, `-54%` ISO noise variance) so low-light camera grain is cleaned *before* upscaling & sharpening

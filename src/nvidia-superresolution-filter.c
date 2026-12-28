@@ -76,6 +76,10 @@ static inline bool rtx_atomic_get(rtx_atomic_flag_t *flag)
 #define S_PRESET_CAM_LOWLT  3
 #define S_PRESET_COMPRESSED 4
 #define S_PRESET_GAME_UI    5
+#define S_SHOW_ADVANCED     "show_advanced"
+#define S_GRP_NOISE_CLARITY "grp_noise_clarity"
+#define S_GRP_DETAIL        "grp_detail"
+#define S_GRP_DIAG_BACKEND  "grp_diag_backend"
 #define S_ENABLE_TRUEHDR    "truehdr"
 #define S_PRESERVE_ALPHA    "preserve_alpha"
 #define S_CAMERA_DENOISE    "camera_denoise"
@@ -142,6 +146,11 @@ static inline bool rtx_atomic_get(rtx_atomic_flag_t *flag)
 #define TEXT_CAMERA_DENOISE_DESC MT_("SuperResolution.CameraDenoise.Desc")
 #define TEXT_CLARITY             MT_("SuperResolution.Clarity")
 #define TEXT_CLARITY_DESC        MT_("SuperResolution.Clarity.Desc")
+#define TEXT_SHOW_ADVANCED       MT_("SuperResolution.ShowAdvanced")
+#define TEXT_SHOW_ADVANCED_DESC  MT_("SuperResolution.ShowAdvanced.Desc")
+#define TEXT_GRP_NOISE_CLARITY   MT_("SuperResolution.Group.NoiseClarity")
+#define TEXT_GRP_DETAIL          MT_("SuperResolution.Group.Detail")
+#define TEXT_GRP_DIAG_BACKEND    MT_("SuperResolution.Group.DiagBackend")
 #define TEXT_TRUEHDR             MT_("SuperResolution.TrueHDR")
 #define TEXT_TRUEHDR_DESC        MT_("SuperResolution.TrueHDR.Desc")
 #define TEXT_PRESERVE_ALPHA      MT_("SuperResolution.PreserveAlpha")
@@ -322,6 +331,8 @@ struct nv_superresolution_data {
 	gs_texrender_t *bp_down_render;
 	gs_texrender_t *bp_stats_render;
 	bool bp_valid;
+	gs_texrender_t *orig_bounds_render;
+	bool orig_bounds_valid;
 
 	/* FSRCNNX 8ch / 16ch FP16 CNN ping-pong feature maps + 2x/final outputs */
 	gs_texrender_t *fx_luma;
@@ -348,6 +359,7 @@ struct nv_superresolution_data {
 	gs_eparam_t *upscaled_param;
 	gs_eparam_t *alpha_source_param;
 	gs_eparam_t *backproj_stats_param;
+	gs_eparam_t *orig_bounds_param;
 	gs_eparam_t *src_size_param;
 	gs_eparam_t *inv_src_size_param;
 	gs_eparam_t *inv_dst_size_param;
@@ -363,6 +375,9 @@ struct nv_superresolution_data {
 	gs_eparam_t *denoise_strength_param;
 	gs_eparam_t *sharpen_strength_param;
 	gs_eparam_t *clarity_strength_param;
+	gs_eparam_t *fused_enhance_param;
+	gs_eparam_t *use_orig_bounds_param;
+	gs_eparam_t *bounds_in_linear_param;
 	gs_eparam_t *compare_split_param;
 	gs_eparam_t *diag_mode_param;
 
@@ -741,6 +756,11 @@ static bool alloc_obs_textures(struct nv_superresolution_data *filter)
 		filter->bp_stats_render = NULL;
 	}
 	filter->bp_valid = false;
+	if (filter->orig_bounds_render) {
+		gs_texrender_destroy(filter->orig_bounds_render);
+		filter->orig_bounds_render = NULL;
+	}
+	filter->orig_bounds_valid = false;
 	destroy_fsrcnnx_texrenders(filter);
 
 	if (filter->ar_texture) {
@@ -1702,11 +1722,18 @@ static bool needs_universal_enhance(const struct nv_superresolution_data *filter
 	return (get_universal_sharpen_amount(filter) > 0.001f || filter->clarity > 0.001f);
 }
 
-/* Runs Universal 2-Radius Adaptive RCAS + Local Clarity (with YCbCr Skin Protection) on ANY backend */
+static bool can_use_fused_enhance(const struct nv_superresolution_data *filter)
+{
+	/* Zero-RT fast-path: inline 2-Radius RCAS + Clarity inside final draw when BackProj is OFF (saves 33MB 4K RT) */
+	return needs_universal_enhance(filter) && filter->backproj_strength <= 0.001f;
+}
+
+/* Runs standalone 4K Universal Enhance pass ONLY when BackProj > 0 needs to read the enhanced HR texture */
 static void run_universal_enhance_pass(struct nv_superresolution_data *filter)
 {
 	filter->enhance_valid = false;
 	if (!filter->effect || !needs_universal_enhance(filter) ||
+	    can_use_fused_enhance(filter) ||
 	    filter->out_width == 0 || filter->out_height == 0)
 		return;
 
@@ -1815,6 +1842,52 @@ static void run_backproj_passes(struct nv_superresolution_data *filter)
 	gs_enable_framebuffer_srgb(prev_srgb);
 }
 
+/* Runs 1080p Original 3x3 Luma Min/Max Pre-Pass (1/4 the pixels of 4K) */
+static void run_orig_bounds_pass(struct nv_superresolution_data *filter)
+{
+	filter->orig_bounds_valid = false;
+	bool need_bounds = filter->detail_control || (filter->diag_mode == S_DIAG_OVERSHOOT);
+	if (!filter->effect || !need_bounds || filter->space != GS_CS_SRGB ||
+	    filter->width == 0 || filter->height == 0 || !filter->render)
+		return;
+
+	gs_texture_t *orig_tex = gs_texrender_get_texture(filter->render);
+	if (!orig_tex)
+		return;
+
+	if (!filter->orig_bounds_render)
+		filter->orig_bounds_render = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+	if (!filter->orig_bounds_render)
+		return;
+
+	struct vec2 inv_src;
+	vec2_set(&inv_src, 1.0f / (float)filter->width, 1.0f / (float)filter->height);
+
+	const bool prev_srgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(false);
+	gs_blend_state_push();
+	gs_enable_blending(false);
+
+	gs_texrender_reset(filter->orig_bounds_render);
+	if (gs_texrender_begin(filter->orig_bounds_render, filter->width, filter->height)) {
+		gs_ortho(0.0f, (float)filter->width, 0.0f, (float)filter->height, -100.0f, 100.0f);
+		gs_effect_set_texture_srgb(filter->image_param, orig_tex);
+		gs_effect_set_vec2(filter->inv_src_size_param, &inv_src);
+		gs_effect_set_float(filter->multiplier_param, 1.0f);
+		if (filter->bounds_in_linear_param)
+			gs_effect_set_float(filter->bounds_in_linear_param, 1.0f);
+		while (gs_effect_loop(filter->effect, "OrigBounds3x3")) {
+			gs_draw_sprite(orig_tex, 0, filter->width, filter->height);
+		}
+		gs_texrender_end(filter->orig_bounds_render);
+		filter->orig_bounds_valid = (gs_texrender_get_texture(filter->orig_bounds_render) != NULL);
+	}
+
+	gs_enable_blending(true);
+	gs_blend_state_pop();
+	gs_enable_framebuffer_srgb(prev_srgb);
+}
+
 static bool draw_superresolution(struct nv_superresolution_data *filter)
 {
 	gs_texture_t *final_tex = get_active_upscaled_texture(filter);
@@ -1842,12 +1915,16 @@ static bool draw_superresolution(struct nv_superresolution_data *filter)
 	} else {
 		gs_effect_set_texture(filter->alpha_source_param, orig_tex);
 	}
-	struct vec2 s_sz, inv_s;
+	struct vec2 s_sz, inv_s, inv_d;
 	vec2_set(&s_sz, (float)filter->width, (float)filter->height);
 	vec2_set(&inv_s, 1.0f / (float)(filter->width ? filter->width : 1u),
 		 1.0f / (float)(filter->height ? filter->height : 1u));
+	vec2_set(&inv_d, 1.0f / (float)(filter->out_width ? filter->out_width : 1u),
+		 1.0f / (float)(filter->out_height ? filter->out_height : 1u));
 	gs_effect_set_vec2(filter->src_size_param, &s_sz);
 	gs_effect_set_vec2(filter->inv_src_size_param, &inv_s);
+	if (filter->inv_dst_size_param)
+		gs_effect_set_vec2(filter->inv_dst_size_param, &inv_d);
 	gs_effect_set_float(filter->multiplier_param, multiplier);
 	gs_effect_set_float(filter->sdr_white_param, obs_get_video_sdr_white_level());
 	gs_effect_set_float(filter->preserve_alpha_param, filter->preserve_alpha ? 1.0f : 0.0f);
@@ -1865,6 +1942,22 @@ static bool draw_superresolution(struct nv_superresolution_data *filter)
 				    (bp_tex && filter->out_tex_kind == OUT_TEX_UNORM_SRGB)
 					    ? filter->backproj_strength
 					    : 0.0f);
+	gs_texture_t *bounds_tex = (filter->orig_bounds_valid && filter->orig_bounds_render &&
+				    filter->space == GS_CS_SRGB && fabsf(multiplier - 1.0f) < 1e-4f)
+					   ? gs_texrender_get_texture(filter->orig_bounds_render)
+					   : NULL;
+	if (filter->orig_bounds_param && bounds_tex)
+		gs_effect_set_texture(filter->orig_bounds_param, bounds_tex);
+	if (filter->use_orig_bounds_param)
+		gs_effect_set_float(filter->use_orig_bounds_param, bounds_tex ? 1.0f : 0.0f);
+	const bool do_fused_enh = can_use_fused_enhance(filter) && !filter->enhance_valid;
+	if (filter->fused_enhance_param)
+		gs_effect_set_float(filter->fused_enhance_param, do_fused_enh ? 1.0f : 0.0f);
+	if (filter->sharpen_strength_param)
+		gs_effect_set_float(filter->sharpen_strength_param,
+				    do_fused_enh ? get_universal_sharpen_amount(filter) : 0.0f);
+	if (filter->clarity_strength_param)
+		gs_effect_set_float(filter->clarity_strength_param, do_fused_enh ? filter->clarity : 0.0f);
 	if (filter->skin_protect_param)
 		gs_effect_set_float(filter->skin_protect_param, filter->skin_protect);
 	gs_effect_set_float(filter->compare_split_param, filter->compare_split);
@@ -2104,6 +2197,11 @@ static void nv_superres_filter_actual_destroy(void *data)
 		filter->bp_stats_render = NULL;
 	}
 	filter->bp_valid = false;
+	if (filter->orig_bounds_render) {
+		gs_texrender_destroy(filter->orig_bounds_render);
+		filter->orig_bounds_render = NULL;
+	}
+	filter->orig_bounds_valid = false;
 	destroy_fsrcnnx_texrenders(filter);
 	if (filter->render) {
 		gs_texrender_destroy(filter->render);
@@ -2320,6 +2418,7 @@ static void *nv_superres_filter_create(obs_data_t *settings, obs_source_t *conte
 		filter->upscaled_param = gs_effect_get_param_by_name(filter->effect, "image_upscaled");
 		filter->alpha_source_param = gs_effect_get_param_by_name(filter->effect, "alpha_source");
 		filter->backproj_stats_param = gs_effect_get_param_by_name(filter->effect, "backproj_stats");
+		filter->orig_bounds_param = gs_effect_get_param_by_name(filter->effect, "orig_bounds");
 		filter->src_size_param = gs_effect_get_param_by_name(filter->effect, "src_size");
 		filter->inv_src_size_param = gs_effect_get_param_by_name(filter->effect, "inv_src_size");
 		filter->inv_dst_size_param = gs_effect_get_param_by_name(filter->effect, "inv_dst_size");
@@ -2335,6 +2434,9 @@ static void *nv_superres_filter_create(obs_data_t *settings, obs_source_t *conte
 		filter->denoise_strength_param = gs_effect_get_param_by_name(filter->effect, "denoise_strength");
 		filter->sharpen_strength_param = gs_effect_get_param_by_name(filter->effect, "sharpen_strength");
 		filter->clarity_strength_param = gs_effect_get_param_by_name(filter->effect, "clarity_strength");
+		filter->fused_enhance_param = gs_effect_get_param_by_name(filter->effect, "fused_enhance");
+		filter->use_orig_bounds_param = gs_effect_get_param_by_name(filter->effect, "use_orig_bounds");
+		filter->bounds_in_linear_param = gs_effect_get_param_by_name(filter->effect, "bounds_in_linear");
 		filter->compare_split_param = gs_effect_get_param_by_name(filter->effect, "compare_split");
 		filter->diag_mode_param = gs_effect_get_param_by_name(filter->effect, "diag_mode");
 	}
@@ -2525,12 +2627,14 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 	}
 
 	if (filter->processed_frame && filter->has_valid_output) {
-		if (needs_universal_enhance(filter) && !filter->enhance_valid) {
+		if (needs_universal_enhance(filter) && !can_use_fused_enhance(filter) && !filter->enhance_valid) {
 			run_universal_enhance_pass(filter);
 			filter->bp_valid = false;
 		}
 		if (filter->backproj_strength > 0.001f && !filter->bp_valid)
 			run_backproj_passes(filter);
+		if ((filter->detail_control || filter->diag_mode == S_DIAG_OVERSHOOT) && !filter->orig_bounds_valid)
+			run_orig_bounds_pass(filter);
 		draw_superresolution(filter);
 		return;
 	}
@@ -2629,11 +2733,14 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 
 		if (ok && filter->has_valid_output) {
 			filter->enhance_valid = false;
-			if (needs_universal_enhance(filter))
+			if (needs_universal_enhance(filter) && !can_use_fused_enhance(filter))
 				run_universal_enhance_pass(filter);
 			filter->bp_valid = false;
 			if (filter->backproj_strength > 0.001f)
 				run_backproj_passes(filter);
+			filter->orig_bounds_valid = false;
+			if (filter->detail_control || filter->diag_mode == S_DIAG_OVERSHOOT)
+				run_orig_bounds_pass(filter);
 			filter->processed_frame = true;
 			draw_superresolution(filter);
 		} else {
@@ -2737,6 +2844,7 @@ static bool on_ui_settings_modified(obs_properties_t *ppts, obs_property_t *p, o
 	int scale = (int)obs_data_get_int(settings, S_SCALE);
 	bool ar_on = obs_data_get_bool(settings, S_ENABLE_AR);
 	bool dc_on = obs_data_get_bool(settings, S_DETAIL_CONTROL);
+	bool show_adv = obs_data_get_bool(settings, S_SHOW_ADVANCED);
 
 	bool is_flex = rtx_backend_supports_arbitrary_scale(type);
 	bool is_custom = is_flex && (scale == S_SCALE_CUSTOM);
@@ -2744,13 +2852,16 @@ static bool on_ui_settings_modified(obs_properties_t *ppts, obs_property_t *p, o
 	obs_property_t *p_scale = obs_properties_get(ppts, S_SCALE);
 	obs_property_t *p_cw = obs_properties_get(ppts, S_CUSTOM_WIDTH);
 	obs_property_t *p_ch = obs_properties_get(ppts, S_CUSTOM_HEIGHT);
+	obs_property_t *p_str = obs_properties_get(ppts, S_STRENGTH);
+	obs_property_t *p_skin = obs_properties_get(ppts, S_SKIN_PROTECT);
+	obs_property_t *p_grp1 = obs_properties_get(ppts, S_GRP_NOISE_CLARITY);
+	obs_property_t *p_grp2 = obs_properties_get(ppts, S_GRP_DETAIL);
+	obs_property_t *p_grp3 = obs_properties_get(ppts, S_GRP_DIAG_BACKEND);
 	obs_property_t *p_hdr = obs_properties_get(ppts, S_ENABLE_TRUEHDR);
 	obs_property_t *p_sr_mode = obs_properties_get(ppts, S_MODE_SR);
-	obs_property_t *p_str = obs_properties_get(ppts, S_STRENGTH);
 	obs_property_t *p_ar_mode = obs_properties_get(ppts, S_MODE_AR);
 	obs_property_t *p_dcore = obs_properties_get(ppts, S_DETAIL_CORE);
 	obs_property_t *p_olim = obs_properties_get(ppts, S_OVERSHOOT_LIMIT);
-	obs_property_t *p_skin = obs_properties_get(ppts, S_SKIN_PROTECT);
 	obs_property_t *p_cbic = obs_properties_get(ppts, S_CHROMA_BICUBIC);
 
 	if (p_scale)
@@ -2759,20 +2870,26 @@ static bool on_ui_settings_modified(obs_properties_t *ppts, obs_property_t *p, o
 		obs_property_set_visible(p_cw, is_custom);
 	if (p_ch)
 		obs_property_set_visible(p_ch, is_custom);
+	if (p_str)
+		obs_property_set_visible(p_str, type != S_TYPE_NONE);
+	if (p_skin)
+		obs_property_set_visible(p_skin, type != S_TYPE_NONE);
+	if (p_grp1)
+		obs_property_set_visible(p_grp1, show_adv);
+	if (p_grp2)
+		obs_property_set_visible(p_grp2, show_adv);
+	if (p_grp3)
+		obs_property_set_visible(p_grp3, show_adv);
 	if (p_hdr)
 		obs_property_set_visible(p_hdr, type == S_TYPE_D3D11_VSR && g_d3d11_truehdr_supported);
 	if (p_sr_mode)
 		obs_property_set_visible(p_sr_mode, type == S_TYPE_SR);
-	if (p_str)
-		obs_property_set_visible(p_str, type != S_TYPE_NONE);
 	if (p_ar_mode)
 		obs_property_set_visible(p_ar_mode, ar_on);
 	if (p_dcore)
 		obs_property_set_visible(p_dcore, dc_on);
 	if (p_olim)
 		obs_property_set_visible(p_olim, dc_on);
-	if (p_skin)
-		obs_property_set_visible(p_skin, dc_on);
 	if (p_cbic)
 		obs_property_set_visible(p_cbic, type == S_TYPE_FSRCNNX || type == S_TYPE_FSRCNNX16 ||
 							type == S_TYPE_ARTCNN_C4F16);
@@ -2916,27 +3033,7 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 	struct nv_superresolution_data *filter = (struct nv_superresolution_data *)data;
 	obs_properties_t *ppts = obs_properties_create_param(filter, NULL);
 
-	obs_property_t *filter_type = obs_properties_add_list(
-		ppts, S_TYPE, TEXT_FILTER, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_set_long_description(filter_type, TEXT_FILTER_DESC);
-	obs_property_list_add_int(filter_type, TEXT_FILTER_NONE, S_TYPE_NONE);
-#ifdef _WIN32
-	if (g_nvvfx_supports_sr)
-		obs_property_list_add_int(filter_type, TEXT_FILTER_SR, S_TYPE_SR);
-	if (g_nvvfx_supports_up)
-		obs_property_list_add_int(filter_type, TEXT_FILTER_UP, S_TYPE_UP);
-	if (g_d3d11_vsr_supported)
-		obs_property_list_add_int(filter_type, TEXT_FILTER_D3D11_VSR, S_TYPE_D3D11_VSR);
-#endif
-	obs_property_list_add_int(filter_type, TEXT_FILTER_FSRCNNX16, S_TYPE_FSRCNNX16);
-	obs_property_list_add_int(filter_type, TEXT_FILTER_ARTCNN, S_TYPE_ARTCNN_C4F16);
-	obs_property_list_add_int(filter_type, TEXT_FILTER_FSRCNNX, S_TYPE_FSRCNNX);
-	obs_property_list_add_int(filter_type, TEXT_FILTER_NIS, S_TYPE_NIS_SHADER);
-#ifdef __APPLE__
-	if (g_metalfx_supported)
-		obs_property_list_add_int(filter_type, TEXT_FILTER_METALFX, S_TYPE_METALFX);
-#endif
-	obs_property_set_modified_callback(filter_type, on_ui_settings_modified);
+	/* ---------------- Basic View (7 Essential Controls) ---------------- */
 
 	obs_property_t *preset = obs_properties_add_list(
 		ppts, S_PRESET, TEXT_PRESET, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -2948,6 +3045,31 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 	obs_property_list_add_int(preset, TEXT_PRESET_GAME_UI, S_PRESET_GAME_UI);
 	obs_property_list_add_int(preset, TEXT_PRESET_CUSTOM, S_PRESET_CUSTOM);
 	obs_property_set_modified_callback(preset, on_preset_modified);
+
+	/* Engines ordered from highest quality/performance to lightest (macOS MetalFX separated) */
+	obs_property_t *filter_type = obs_properties_add_list(
+		ppts, S_TYPE, TEXT_FILTER, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_set_long_description(filter_type, TEXT_FILTER_DESC);
+#ifdef __APPLE__
+	if (g_metalfx_supported)
+		obs_property_list_add_int(filter_type, TEXT_FILTER_METALFX, S_TYPE_METALFX);
+#endif
+	obs_property_list_add_int(filter_type, TEXT_FILTER_ARTCNN, S_TYPE_ARTCNN_C4F16);
+	obs_property_list_add_int(filter_type, TEXT_FILTER_FSRCNNX16, S_TYPE_FSRCNNX16);
+#ifdef _WIN32
+	if (g_nvvfx_supports_sr)
+		obs_property_list_add_int(filter_type, TEXT_FILTER_SR, S_TYPE_SR);
+	if (g_d3d11_vsr_supported)
+		obs_property_list_add_int(filter_type, TEXT_FILTER_D3D11_VSR, S_TYPE_D3D11_VSR);
+#endif
+	obs_property_list_add_int(filter_type, TEXT_FILTER_FSRCNNX, S_TYPE_FSRCNNX);
+#ifdef _WIN32
+	if (g_nvvfx_supports_up)
+		obs_property_list_add_int(filter_type, TEXT_FILTER_UP, S_TYPE_UP);
+#endif
+	obs_property_list_add_int(filter_type, TEXT_FILTER_NIS, S_TYPE_NIS_SHADER);
+	obs_property_list_add_int(filter_type, TEXT_FILTER_NONE, S_TYPE_NONE);
+	obs_property_set_modified_callback(filter_type, on_ui_settings_modified);
 
 	obs_property_t *scale = obs_properties_add_list(
 		ppts, S_SCALE, TEXT_SCALE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -2966,92 +3088,115 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 	obs_properties_add_int(ppts, S_CUSTOM_WIDTH, TEXT_CUSTOM_WIDTH, 64, 7680, 2);
 	obs_properties_add_int(ppts, S_CUSTOM_HEIGHT, TEXT_CUSTOM_HEIGHT, 64, 4320, 2);
 
-	if (g_d3d11_truehdr_supported) {
-		obs_property_t *hdr = obs_properties_add_bool(ppts, S_ENABLE_TRUEHDR, TEXT_TRUEHDR);
-		obs_property_set_long_description(hdr, TEXT_TRUEHDR_DESC);
-	}
-
-	obs_property_t *alpha = obs_properties_add_bool(ppts, S_PRESERVE_ALPHA, TEXT_PRESERVE_ALPHA);
-	obs_property_set_long_description(alpha, TEXT_PRESERVE_ALPHA_DESC);
-
-	obs_property_t *denoise = obs_properties_add_float_slider(
-		ppts, S_CAMERA_DENOISE, TEXT_CAMERA_DENOISE, 0.0, 100.0, 5.0);
-	obs_property_float_set_suffix(denoise, "%");
-	obs_property_set_long_description(denoise, TEXT_CAMERA_DENOISE_DESC);
-
 	/* Universal 2-Radius Adaptive RCAS Sharpening (applies to ALL active backends) */
 	obs_properties_add_float_slider(ppts, S_STRENGTH, TEXT_UP_STRENGTH, 0.0, 1.0, 0.05);
-
-	obs_property_t *clar = obs_properties_add_float_slider(
-		ppts, S_CLARITY, TEXT_CLARITY, 0.0, 100.0, 5.0);
-	obs_property_float_set_suffix(clar, "%");
-	obs_property_set_long_description(clar, TEXT_CLARITY_DESC);
-
-	obs_property_t *dc = obs_properties_add_bool(ppts, S_DETAIL_CONTROL, TEXT_DETAIL_CONTROL);
-	obs_property_set_long_description(dc, TEXT_DETAIL_CONTROL_DESC);
-	obs_property_set_modified_callback(dc, on_ui_settings_modified);
-
-	obs_property_t *blend = obs_properties_add_float_slider(
-		ppts, S_DETAIL_BLEND, TEXT_DETAIL_BLEND, 0.0, 200.0, 5.0);
-	obs_property_float_set_suffix(blend, "%");
-	obs_property_set_long_description(blend, TEXT_DETAIL_BLEND_DESC);
-
-	obs_property_t *dcore = obs_properties_add_float_slider(
-		ppts, S_DETAIL_CORE, TEXT_DETAIL_CORE, 0.0, 0.05, 0.001);
-	obs_property_set_long_description(dcore, TEXT_DETAIL_CORE_DESC);
-
-	obs_property_t *olim = obs_properties_add_float_slider(
-		ppts, S_OVERSHOOT_LIMIT, TEXT_OVERSHOOT_LIMIT, 0.0, 0.15, 0.005);
-	obs_property_set_long_description(olim, TEXT_OVERSHOOT_LIMIT_DESC);
 
 	obs_property_t *skin = obs_properties_add_float_slider(
 		ppts, S_SKIN_PROTECT, TEXT_SKIN_PROTECT, 0.0, 100.0, 5.0);
 	obs_property_float_set_suffix(skin, "%");
 	obs_property_set_long_description(skin, TEXT_SKIN_PROTECT_DESC);
 
-	obs_property_t *bp = obs_properties_add_float_slider(
-		ppts, S_BACKPROJ_STRENGTH, TEXT_BACKPROJ, 0.0, 100.0, 5.0);
-	obs_property_float_set_suffix(bp, "%");
-	obs_property_set_long_description(bp, TEXT_BACKPROJ_DESC);
-
-	obs_property_t *cbic = obs_properties_add_bool(ppts, S_CHROMA_BICUBIC, TEXT_CHROMA_BICUBIC);
-	obs_property_set_long_description(cbic, TEXT_CHROMA_BICUBIC_DESC);
-
 	obs_property_t *cmp = obs_properties_add_float_slider(
 		ppts, S_COMPARE_SPLIT, TEXT_COMPARE_SPLIT, 0.0, 100.0, 1.0);
 	obs_property_float_set_suffix(cmp, "%");
 	obs_property_set_long_description(cmp, TEXT_COMPARE_SPLIT_DESC);
 
+	obs_property_t *adv = obs_properties_add_bool(ppts, S_SHOW_ADVANCED, TEXT_SHOW_ADVANCED);
+	obs_property_set_long_description(adv, TEXT_SHOW_ADVANCED_DESC);
+	obs_property_set_modified_callback(adv, on_ui_settings_modified);
+
+	/* ---------------- Advanced Group 1: Noise & Clarity ---------------- */
+	obs_properties_t *grp_nc = obs_properties_create();
+	obs_property_t *denoise = obs_properties_add_float_slider(
+		grp_nc, S_CAMERA_DENOISE, TEXT_CAMERA_DENOISE, 0.0, 100.0, 5.0);
+	obs_property_float_set_suffix(denoise, "%");
+	obs_property_set_long_description(denoise, TEXT_CAMERA_DENOISE_DESC);
+
+	obs_property_t *clar = obs_properties_add_float_slider(
+		grp_nc, S_CLARITY, TEXT_CLARITY, 0.0, 100.0, 5.0);
+	obs_property_float_set_suffix(clar, "%");
+	obs_property_set_long_description(clar, TEXT_CLARITY_DESC);
+
+	obs_property_t *p_grp_nc = obs_properties_add_group(
+		ppts, S_GRP_NOISE_CLARITY, TEXT_GRP_NOISE_CLARITY, OBS_GROUP_NORMAL, grp_nc);
+	obs_property_set_visible(p_grp_nc, false);
+
+	/* ---------------- Advanced Group 2: Detail & Halo Control ---------------- */
+	obs_properties_t *grp_det = obs_properties_create();
+	obs_property_t *dc = obs_properties_add_bool(grp_det, S_DETAIL_CONTROL, TEXT_DETAIL_CONTROL);
+	obs_property_set_long_description(dc, TEXT_DETAIL_CONTROL_DESC);
+	obs_property_set_modified_callback(dc, on_ui_settings_modified);
+
+	obs_property_t *blend = obs_properties_add_float_slider(
+		grp_det, S_DETAIL_BLEND, TEXT_DETAIL_BLEND, 0.0, 200.0, 5.0);
+	obs_property_float_set_suffix(blend, "%");
+	obs_property_set_long_description(blend, TEXT_DETAIL_BLEND_DESC);
+
+	obs_property_t *dcore = obs_properties_add_float_slider(
+		grp_det, S_DETAIL_CORE, TEXT_DETAIL_CORE, 0.0, 0.05, 0.001);
+	obs_property_set_long_description(dcore, TEXT_DETAIL_CORE_DESC);
+
+	obs_property_t *olim = obs_properties_add_float_slider(
+		grp_det, S_OVERSHOOT_LIMIT, TEXT_OVERSHOOT_LIMIT, 0.0, 0.15, 0.005);
+	obs_property_set_long_description(olim, TEXT_OVERSHOOT_LIMIT_DESC);
+
+	obs_property_t *bp = obs_properties_add_float_slider(
+		grp_det, S_BACKPROJ_STRENGTH, TEXT_BACKPROJ, 0.0, 100.0, 5.0);
+	obs_property_float_set_suffix(bp, "%");
+	obs_property_set_long_description(bp, TEXT_BACKPROJ_DESC);
+
+	obs_property_t *cbic = obs_properties_add_bool(grp_det, S_CHROMA_BICUBIC, TEXT_CHROMA_BICUBIC);
+	obs_property_set_long_description(cbic, TEXT_CHROMA_BICUBIC_DESC);
+
+	obs_property_t *p_grp_det = obs_properties_add_group(
+		ppts, S_GRP_DETAIL, TEXT_GRP_DETAIL, OBS_GROUP_NORMAL, grp_det);
+	obs_property_set_visible(p_grp_det, false);
+
+	/* ---------------- Advanced Group 3: Diagnostics & Backend Options ---------------- */
+	obs_properties_t *grp_db = obs_properties_create();
 	obs_property_t *diag = obs_properties_add_list(
-		ppts, S_DIAG_MODE, TEXT_DIAG_MODE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+		grp_db, S_DIAG_MODE, TEXT_DIAG_MODE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(diag, TEXT_DIAG_OFF, S_DIAG_OFF);
 	obs_property_list_add_int(diag, TEXT_DIAG_DIFF5, S_DIAG_DIFF5);
 	obs_property_list_add_int(diag, TEXT_DIAG_OVERSHOOT, S_DIAG_OVERSHOOT);
 	obs_property_list_add_int(diag, TEXT_DIAG_SKIN_MASK, S_DIAG_SKIN_MASK);
 	obs_property_set_long_description(diag, TEXT_DIAG_MODE_DESC);
 
+	obs_property_t *alpha = obs_properties_add_bool(grp_db, S_PRESERVE_ALPHA, TEXT_PRESERVE_ALPHA);
+	obs_property_set_long_description(alpha, TEXT_PRESERVE_ALPHA_DESC);
+
+	if (g_d3d11_truehdr_supported) {
+		obs_property_t *hdr = obs_properties_add_bool(grp_db, S_ENABLE_TRUEHDR, TEXT_TRUEHDR);
+		obs_property_set_long_description(hdr, TEXT_TRUEHDR_DESC);
+	}
+
 	if (g_nvvfx_supports_sr) {
 		obs_property_t *sr_mode = obs_properties_add_list(
-			ppts, S_MODE_SR, TEXT_SR_MODE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+			grp_db, S_MODE_SR, TEXT_SR_MODE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 		obs_property_list_add_int(sr_mode, TEXT_SR_MODE_WEAK, S_MODE_WEAK);
 		obs_property_list_add_int(sr_mode, TEXT_SR_MODE_STRONG, S_MODE_STRONG);
 		obs_property_set_long_description(sr_mode, TEXT_SR_MODE_DESC);
 	}
 
 	if (g_nvvfx_supports_ar) {
-		obs_property_t *ar_pass = obs_properties_add_bool(ppts, S_ENABLE_AR, TEXT_AR);
+		obs_property_t *ar_pass = obs_properties_add_bool(grp_db, S_ENABLE_AR, TEXT_AR);
 		obs_property_set_long_description(ar_pass, TEXT_AR_DESC);
 		obs_property_set_modified_callback(ar_pass, on_ui_settings_modified);
 
 		obs_property_t *ar_modes = obs_properties_add_list(
-			ppts, S_MODE_AR, TEXT_AR_MODE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+			grp_db, S_MODE_AR, TEXT_AR_MODE, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 		obs_property_set_long_description(ar_modes, TEXT_AR_MODE_DESC);
 		obs_property_list_add_int(ar_modes, TEXT_AR_MODE_WEAK, S_MODE_WEAK);
 		obs_property_list_add_int(ar_modes, TEXT_AR_MODE_STRONG, S_MODE_STRONG);
 	}
 
-	obs_properties_add_button2(ppts, S_PROPS_VERIFY, TEXT_BUTTON_VERIFY, on_verify_clicked, filter);
+	obs_properties_add_button2(grp_db, S_PROPS_VERIFY, TEXT_BUTTON_VERIFY, on_verify_clicked, filter);
 
+	obs_property_t *p_grp_db = obs_properties_add_group(
+		ppts, S_GRP_DIAG_BACKEND, TEXT_GRP_DIAG_BACKEND, OBS_GROUP_NORMAL, grp_db);
+	obs_property_set_visible(p_grp_db, false);
+
+	/* ---------------- Status / Validation Footer ---------------- */
 	obs_properties_add_text(ppts, S_VALID_TARGET, TEXT_VALID_TARGET, OBS_TEXT_INFO);
 
 	obs_property_t *p_vsr_warn =
@@ -3076,6 +3221,7 @@ static void nv_superres_filter_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_int(settings, S_TYPE, get_recommended_default_backend());
 	obs_data_set_default_int(settings, S_PRESET, S_PRESET_CAM_NAT);
+	obs_data_set_default_bool(settings, S_SHOW_ADVANCED, false);
 	obs_data_set_default_int(settings, S_SCALE, S_SCALE_DEFAULT);
 	obs_data_set_default_int(settings, S_CUSTOM_WIDTH, 1920);
 	obs_data_set_default_int(settings, S_CUSTOM_HEIGHT, 1080);

@@ -9,6 +9,7 @@ uniform texture2d image;
 uniform texture2d image_upscaled;
 uniform texture2d backproj_stats;
 uniform texture2d alpha_source;
+uniform texture2d orig_bounds;
 uniform float2 src_size;
 uniform float2 inv_src_size;
 uniform float2 inv_dst_size;
@@ -25,6 +26,9 @@ uniform float skin_protect;
 uniform float denoise_strength;
 uniform float sharpen_strength;
 uniform float clarity_strength;
+uniform float fused_enhance;
+uniform float use_orig_bounds;
+uniform float bounds_in_linear;
 uniform float diag_mode;
 
 sampler_state texSampler {
@@ -61,42 +65,6 @@ VertInOut VSDefault(VertData v_in)
 	return v_out;
 }
 
-float SampleAlpha(float2 uv)
-{
-	return (preserve_alpha > 0.5) ? alpha_source.Sample(texSampler, uv).a : 1.0;
-}
-
-float4 SampleUpscaledSrgbToLinear(float2 uv)
-{
-	float3 rgb = srgb_nonlinear_to_linear(saturate(image_upscaled.Sample(texSampler, uv).rgb));
-	float a = SampleAlpha(uv);
-	return float4(rgb * a, a);
-}
-
-float4 SampleUpscaledDirectSrgb(float2 uv)
-{
-	float3 rgb = saturate(image_upscaled.Sample(texSampler, uv).rgb);
-	float a = SampleAlpha(uv);
-	return float4(rgb * a, a);
-}
-
-float4 SampleUpscaledLinear(float2 uv)
-{
-	float3 rgb = image_upscaled.Sample(texSampler, uv).rgb;
-	float a = SampleAlpha(uv);
-	return float4(rgb * a, a);
-}
-
-float3 SamplePQToLinearRec709Normalized(float2 uv)
-{
-	float3 pq = saturate(image_upscaled.Sample(texSampler, uv).rgb);
-	float3 lin2020 = float3(
-		st2084_to_linear_channel(pq.r),
-		st2084_to_linear_channel(pq.g),
-		st2084_to_linear_channel(pq.b));
-	return rec2020_to_rec709(lin2020);
-}
-
 float Luma709(float3 c)
 {
 	return dot(c, float3(0.2126, 0.7152, 0.0722));
@@ -125,6 +93,135 @@ float ComputeSkinMask(float3 rgb_perc)
 	return saturate(chroma_mask * luma_gate);
 }
 
+float3 EvalRCASRing(float3 c, float3 n, float3 s, float3 w, float3 e, float amount)
+{
+	float3 min_all = min(min(min(n, s), min(w, e)), c);
+	float3 max_all = max(max(max(n, s), max(w, e)), c);
+
+	float3 hit_min = min_all / max(max_all * 4.0, float3(0.0001, 0.0001, 0.0001));
+	float3 hit_max = (float3(1.0, 1.0, 1.0) - max_all) /
+			 min(float3(4.0, 4.0, 4.0) * min_all - float3(4.0, 4.0, 4.0),
+			     float3(-0.0001, -0.0001, -0.0001));
+	float3 lobe_rgb = max(-hit_min, hit_max);
+	float lobe = clamp(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), -0.22, 0.0);
+
+	/* AMD FidelityFX FSR_RCAS_DENOISE: attenuate sharpening on isolated camera grain */
+	float l_c = Luma709(c);
+	float l_n = Luma709(n);
+	float l_s = Luma709(s);
+	float l_w = Luma709(w);
+	float l_e = Luma709(e);
+	float l_min = min(min(min(l_n, l_s), min(l_w, l_e)), l_c);
+	float l_max = max(max(max(l_n, l_s), max(l_w, l_e)), l_c);
+	float nz = saturate(abs(0.25 * (l_n + l_s + l_w + l_e) - l_c) / max(l_max - l_min, 0.0001));
+	float denoise_scale = 1.0 - 0.5 * nz;
+
+	float w_rcas = lobe * saturate(amount) * denoise_scale;
+	return saturate((w_rcas * (n + s + w + e) + c) / (1.0 + 4.0 * w_rcas));
+}
+
+/*
+ * Inline Fused Universal Enhance on `image_upscaled` (zero-RT fast-path when BackProj == 0).
+ * Identical math to PSUniversalEnhance, avoiding a 33MB 4K intermediate render target.
+ */
+float3 EvalUniversalEnhanceUpscaled(float2 uv, float3 rgb)
+{
+	float sh = saturate(sharpen_strength);
+	float cl = saturate(clarity_strength);
+	if (sh <= 0.001 && cl <= 0.001)
+		return rgb;
+
+	float skin_m = (skin_protect > 0.001) ? (ComputeSkinMask(rgb) * saturate(skin_protect)) : 0.0;
+
+	if (sh > 0.001) {
+		float eff_sh = sh * (1.0 - 0.55 * skin_m);
+		float2 dx1 = float2(inv_dst_size.x, 0.0);
+		float2 dy1 = float2(0.0, inv_dst_size.y);
+		float3 n1 = image_upscaled.Sample(texSampler, uv - dy1).rgb;
+		float3 s1 = image_upscaled.Sample(texSampler, uv + dy1).rgb;
+		float3 w1 = image_upscaled.Sample(texSampler, uv - dx1).rgb;
+		float3 e1 = image_upscaled.Sample(texSampler, uv + dx1).rgb;
+		float3 sharp_fine = EvalRCASRing(rgb, n1, s1, w1, e1, eff_sh);
+
+		float2 dx2 = dx1 * 2.0;
+		float2 dy2 = dy1 * 2.0;
+		float3 n2 = image_upscaled.Sample(texSampler, uv - dy2).rgb;
+		float3 s2 = image_upscaled.Sample(texSampler, uv + dy2).rgb;
+		float3 w2 = image_upscaled.Sample(texSampler, uv - dx2).rgb;
+		float3 e2 = image_upscaled.Sample(texSampler, uv + dx2).rgb;
+		float3 sharp_med = EvalRCASRing(rgb, n2, s2, w2, e2, eff_sh);
+
+		rgb = saturate(0.45 * sharp_fine + 0.55 * sharp_med);
+	}
+
+	if (cl > 0.001) {
+		float2 r_card = inv_dst_size * 3.0;
+		float2 r_diag = inv_dst_size * 2.5;
+		float y_loc = 0.0;
+		y_loc += Luma709(image_upscaled.Sample(texSampler, uv + float2( r_card.x,  0.0)).rgb);
+		y_loc += Luma709(image_upscaled.Sample(texSampler, uv + float2(-r_card.x,  0.0)).rgb);
+		y_loc += Luma709(image_upscaled.Sample(texSampler, uv + float2( 0.0,  r_card.y)).rgb);
+		y_loc += Luma709(image_upscaled.Sample(texSampler, uv + float2( 0.0, -r_card.y)).rgb);
+		y_loc += Luma709(image_upscaled.Sample(texSampler, uv + float2( r_diag.x,  r_diag.y)).rgb);
+		y_loc += Luma709(image_upscaled.Sample(texSampler, uv + float2(-r_diag.x,  r_diag.y)).rgb);
+		y_loc += Luma709(image_upscaled.Sample(texSampler, uv + float2( r_diag.x, -r_diag.y)).rgb);
+		y_loc += Luma709(image_upscaled.Sample(texSampler, uv + float2(-r_diag.x, -r_diag.y)).rgb);
+		y_loc *= 0.125;
+
+		float y_cur = Luma709(rgb);
+		float lc = y_cur - y_loc;
+		float core = max(detail_core, 0.004) * (1.0 + 1.5 * skin_m);
+		float lc_c = sign(lc) * max(abs(lc) - core, 0.0);
+		float lc_soft = lc_c / (1.0 + abs(lc_c) * 6.0);
+		float midtone_w = smoothstep(0.03, 0.14, y_cur) * (1.0 - smoothstep(0.86, 0.97, y_cur));
+		float delta_y = lc_soft * cl * 0.55 * midtone_w * (1.0 - 0.65 * skin_m);
+		rgb = saturate(rgb + delta_y);
+	}
+
+	return rgb;
+}
+
+float SampleAlpha(float2 uv)
+{
+	return (preserve_alpha > 0.5) ? alpha_source.Sample(texSampler, uv).a : 1.0;
+}
+
+float4 SampleUpscaledSrgbToLinear(float2 uv)
+{
+	float3 rgb = saturate(image_upscaled.Sample(texSampler, uv).rgb);
+	if (fused_enhance > 0.5)
+		rgb = EvalUniversalEnhanceUpscaled(uv, rgb);
+	rgb = srgb_nonlinear_to_linear(rgb);
+	float a = SampleAlpha(uv);
+	return float4(rgb * a, a);
+}
+
+float4 SampleUpscaledDirectSrgb(float2 uv)
+{
+	float3 rgb = saturate(image_upscaled.Sample(texSampler, uv).rgb);
+	if (fused_enhance > 0.5)
+		rgb = EvalUniversalEnhanceUpscaled(uv, rgb);
+	float a = SampleAlpha(uv);
+	return float4(rgb * a, a);
+}
+
+float4 SampleUpscaledLinear(float2 uv)
+{
+	float3 rgb = image_upscaled.Sample(texSampler, uv).rgb;
+	float a = SampleAlpha(uv);
+	return float4(rgb * a, a);
+}
+
+float3 SamplePQToLinearRec709Normalized(float2 uv)
+{
+	float3 pq = saturate(image_upscaled.Sample(texSampler, uv).rgb);
+	float3 lin2020 = float3(
+		st2084_to_linear_channel(pq.r),
+		st2084_to_linear_channel(pq.g),
+		st2084_to_linear_channel(pq.b));
+	return rec2020_to_rec709(lin2020);
+}
+
 float4 CatmullRomWeights(float t)
 {
 	float t2 = t * t;
@@ -150,14 +247,68 @@ float3 FromPerceptual(float3 c, bool in_linear)
 }
 
 /*
+ * Fast 5-tap bilinear-optimized Catmull-Rom Bicubic base upscaling at 4K.
+ * Reduces 4K texture fetches from 16 to 5 (-69%) while preserving exact DC & crisp base.
+ */
+float3 SampleFastCatmullRom5(float2 uv, float orig_multiplier, bool in_linear)
+{
+	float2 tex_pos = uv * src_size;
+	float2 tc1 = floor(tex_pos - float2(0.5, 0.5)) + float2(0.5, 0.5);
+	float2 f = tex_pos - tc1;
+	float2 f2 = f * f;
+	float2 f3 = f2 * f;
+
+	float2 w0 = f2 - 0.5 * (f3 + f);
+	float2 w1 = 1.5 * f3 - 2.5 * f2 + float2(1.0, 1.0);
+	float2 w3 = 0.5 * (f3 - f2);
+	float2 w2 = float2(1.0, 1.0) - w0 - w1 - w3;
+
+	float2 w12 = w1 + w2;
+	float2 tc0 = (tc1 - float2(1.0, 1.0)) * inv_src_size;
+	float2 tc3 = (tc1 + float2(2.0, 2.0)) * inv_src_size;
+	float2 tc12 = (tc1 + w2 / max(w12, float2(0.0001, 0.0001))) * inv_src_size;
+
+	float4 t_top = alpha_source.Sample(texSampler, float2(tc12.x, tc0.y));
+	float4 t_lft = alpha_source.Sample(texSampler, float2(tc0.x,  tc12.y));
+	float4 t_ctr = alpha_source.Sample(texSampler, float2(tc12.x, tc12.y));
+	float4 t_rgt = alpha_source.Sample(texSampler, float2(tc3.x,  tc12.y));
+	float4 t_bot = alpha_source.Sample(texSampler, float2(tc12.x, tc3.y));
+
+	float3 c_top = ToPerceptual(((t_top.a > 0.001) ? (t_top.rgb / t_top.a) : t_top.rgb) * orig_multiplier, in_linear);
+	float3 c_lft = ToPerceptual(((t_lft.a > 0.001) ? (t_lft.rgb / t_lft.a) : t_lft.rgb) * orig_multiplier, in_linear);
+	float3 c_ctr = ToPerceptual(((t_ctr.a > 0.001) ? (t_ctr.rgb / t_ctr.a) : t_ctr.rgb) * orig_multiplier, in_linear);
+	float3 c_rgt = ToPerceptual(((t_rgt.a > 0.001) ? (t_rgt.rgb / t_rgt.a) : t_rgt.rgb) * orig_multiplier, in_linear);
+	float3 c_bot = ToPerceptual(((t_bot.a > 0.001) ? (t_bot.rgb / t_bot.a) : t_bot.rgb) * orig_multiplier, in_linear);
+
+	float wt_top = w12.x * w0.y;
+	float wt_lft = w0.x  * w12.y;
+	float wt_ctr = w12.x * w12.y;
+	float wt_rgt = w3.x  * w12.y;
+	float wt_bot = w12.x * w3.y;
+	float w_sum = wt_top + wt_lft + wt_ctr + wt_rgt + wt_bot;
+
+	float3 acc = (c_top * wt_top + c_lft * wt_lft + c_ctr * wt_ctr + c_rgt * wt_rgt + c_bot * wt_bot) / max(w_sum, 0.0001);
+	return max(acc, float3(0.0, 0.0, 0.0));
+}
+
+/*
  * Computes Catmull-Rom Bicubic base upscaling AND strict 3x3 Min/Max luma bounds
- * in perceptual sRGB space strictly from the ACTUAL original input texels
- * (never from Catmull-Rom negative lobes). Guarantees identical behavior between
- * OBS Main Canvas (Linear) and OBS Filter Preview (Direct sRGB).
+ * in perceptual sRGB space strictly from the ACTUAL original input texels.
+ * When `use_orig_bounds > 0.5`, uses the 1080p precomputed 3x3 min/max texture (1 tap)
+ * + 5-tap fast Catmull-Rom (total 6 fetches at 4K vs 16 fetches).
  */
 void SampleOrigCatmullRomAndMinMax3x3(float2 uv, float orig_multiplier, bool in_linear,
 				      out float3 out_base_perc, out float out_mn_y, out float out_mx_y)
 {
+	if (use_orig_bounds > 0.5) {
+		out_base_perc = SampleFastCatmullRom5(uv, orig_multiplier, in_linear);
+		float2 snap_uv = (floor(uv * src_size) + float2(0.5, 0.5)) * inv_src_size;
+		float2 mm = orig_bounds.Sample(texSampler, snap_uv).rg;
+		out_mn_y = mm.x;
+		out_mx_y = mm.y;
+		return;
+	}
+
 	float2 pos = uv * src_size - float2(0.5, 0.5);
 	float2 base_px = floor(pos);
 	float2 f = pos - base_px;
@@ -568,40 +719,35 @@ float4 PSCameraDenoise(FragData f_in) : TARGET
 	return float4(saturate(lerp(center.rgb, denoised, s)), center.a);
 }
 
-/* -------------------- Universal 2-Radius Adaptive RCAS + Local Clarity (All Backends) -------------------- */
-
-float3 EvalRCASRing(float3 c, float3 n, float3 s, float3 w, float3 e, float amount)
-{
-	float3 min_all = min(min(min(n, s), min(w, e)), c);
-	float3 max_all = max(max(max(n, s), max(w, e)), c);
-
-	float3 hit_min = min_all / max(max_all * 4.0, float3(0.0001, 0.0001, 0.0001));
-	float3 hit_max = (float3(1.0, 1.0, 1.0) - max_all) /
-			 min(float3(4.0, 4.0, 4.0) * min_all - float3(4.0, 4.0, 4.0),
-			     float3(-0.0001, -0.0001, -0.0001));
-	float3 lobe_rgb = max(-hit_min, hit_max);
-	float lobe = clamp(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), -0.22, 0.0);
-
-	/* AMD FidelityFX FSR_RCAS_DENOISE: attenuate sharpening on isolated camera grain */
-	float l_c = Luma709(c);
-	float l_n = Luma709(n);
-	float l_s = Luma709(s);
-	float l_w = Luma709(w);
-	float l_e = Luma709(e);
-	float l_min = min(min(min(l_n, l_s), min(l_w, l_e)), l_c);
-	float l_max = max(max(max(l_n, l_s), max(l_w, l_e)), l_c);
-	float nz = saturate(abs(0.25 * (l_n + l_s + l_w + l_e) - l_c) / max(l_max - l_min, 0.0001));
-	float denoise_scale = 1.0 - 0.5 * nz;
-
-	float w_rcas = lobe * saturate(amount) * denoise_scale;
-	return saturate((w_rcas * (n + s + w + e) + c) / (1.0 + 4.0 * w_rcas));
-}
+/* -------------------- 1080p Original 3x3 Luma Min/Max Pre-Pass -------------------- */
 
 /*
- * Universal Post-Upscale Enhancement Pass (Output Resolution, Perceptual sRGB):
- *   1. Dual-Radius Adaptive RCAS (1px fine micro-edge + 2px 1080p-to-4K edge transition)
- *   2. Luma-Only Local Clarity / Micro-Contrast (restores lens depth without color shift)
- *   3. Automatic YCbCr Skin-Tone attenuation so faces stay smooth while eyes/hair/clothes pop.
+ * Computes exact 3x3 neighborhood min/max perceptual luma at source resolution (W_in x H_in,
+ * 1/4 the pixels of 4K). Eliminates the 9-tap min/max search from every 4K output pixel.
+ */
+float4 PSOrigBounds3x3(FragData f_in) : TARGET
+{
+	float mn_y = 1e6;
+	float mx_y = -1e6;
+	for (int j = -1; j <= 1; ++j) {
+		for (int i = -1; i <= 1; ++i) {
+			float4 tap = image.Sample(texSampler, f_in.uv + float2(float(i), float(j)) * inv_src_size);
+			float3 tap_rgb = ((tap.a > 0.001) ? (tap.rgb / tap.a) : tap.rgb) * multiplier;
+			float3 tap_perc = (bounds_in_linear > 0.5)
+						  ? srgb_linear_to_nonlinear(max(tap_rgb, float3(0.0, 0.0, 0.0)))
+						  : saturate(tap_rgb);
+			float y_tap = Luma709(tap_perc);
+			mn_y = min(mn_y, y_tap);
+			mx_y = max(mx_y, y_tap);
+		}
+	}
+	return float4(mn_y, mx_y, 0.0, 1.0);
+}
+
+/* -------------------- Universal 2-Radius Adaptive RCAS + Local Clarity (All Backends) -------------------- */
+
+/*
+ * Standalone Post-Upscale Enhancement Pass (used when BackProj > 0 so BackProj reads enhanced HR).
  */
 float4 PSUniversalEnhance(FragData f_in) : TARGET
 {
@@ -835,5 +981,14 @@ technique UniversalEnhance
 	{
 		vertex_shader = VSDefault(v_in);
 		pixel_shader  = PSUniversalEnhance(f_in);
+	}
+}
+
+technique OrigBounds3x3
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSOrigBounds3x3(f_in);
 	}
 }

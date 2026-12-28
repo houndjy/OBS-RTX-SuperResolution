@@ -4,7 +4,7 @@
 > 이 저장소는 **[Ben Jolley](https://github.com/Bemjo)** 님의 **[Bemjo/OBS-RTX-SuperResolution](https://github.com/Bemjo/OBS-RTX-SuperResolution)** (v1.2, GPL-2.0)을 포크(Fork)하여 확장·현대화한 프로젝트입니다.
 >
 > **v2.x 개발 주체 (AI Development Disclosure)**  
-> v2.0~v2.4의 **치명적 버그 수정, 네이티브 D3D11 RTX VSR/TrueHDR 백엔드, FSRCNNX 16ch/8ch & ArtCNN C4F16 실시간 신경망 업스케일러, 카메라 사전 노이즈 억제(Bilateral Pre-Denoise), 전 백엔드 공통 2-반경 RCAS + 로컬 명료도(Clarity), 지각적 sRGB 디테일 부스트(0~200%)·SSimSuperRes 역투영·YCbCr 피부톤 보호 마스크·원클릭 프리셋, GTX용 Edge-Adaptive + RCAS 셰이더, macOS Apple Silicon(M1~M5) MetalFX 백엔드, OBS 33 대응, 실시간 전/후 비교 분할선·진단 뷰 및 GitHub Actions 멀티플랫폼 자동 빌드/릴리즈 파이프라인**은 **Google DeepMind의 Antigravity AI 에이전트**가 설계·구현·검증했습니다.
+> v2.0~v2.5의 **치명적 버그 수정, 네이티브 D3D11 RTX VSR/TrueHDR 백엔드, FSRCNNX 16ch/8ch & ArtCNN C4F16 실시간 신경망 업스케일러, 카메라 사전 노이즈 억제(Bilateral Pre-Denoise), 전 백엔드 공통 2-반경 RCAS + 로컬 명료도(Clarity), 지각적 sRGB 디테일 부스트(0~200%)·SSimSuperRes 역투영·YCbCr 피부톤 보호 마스크·원클릭 프리셋, 간소화 2단 UI(기본 7개 + 고급 3그룹)·성능순 엔진 정렬, 4K 1080p 사전 경계 통계·5-tap Catmull-Rom·Zero-RT Fused Enhance 경량화, GTX용 Edge-Adaptive + RCAS 셰이더, macOS Apple Silicon(M1~M5) MetalFX 백엔드, OBS 33 대응, 실시간 전/후 비교 분할선·진단 뷰 및 GitHub Actions 멀티플랫폼 자동 빌드/릴리즈 파이프라인**은 **Google DeepMind의 Antigravity AI 에이전트**가 설계·구현·검증했습니다.
 
 ---
 

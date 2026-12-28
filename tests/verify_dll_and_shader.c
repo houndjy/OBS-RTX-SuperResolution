@@ -331,12 +331,16 @@ int main(int argc, char **argv)
 				 "  float denoise_strength;\n"
 				 "  float sharpen_strength;\n"
 				 "  float clarity_strength;\n"
+				 "  float fused_enhance;\n"
+				 "  float use_orig_bounds;\n"
+				 "  float bounds_in_linear;\n"
 				 "  float diag_mode;\n"
 				 "};\n"
 				 "Texture2D image : register(t0);\n"
 				 "Texture2D image_upscaled : register(t1);\n"
 				 "Texture2D alpha_source : register(t2);\n"
 				 "Texture2D backproj_stats : register(t3);\n"
+				 "Texture2D orig_bounds : register(t4);\n"
 				 "SamplerState texSampler : register(s0);\n"
 				 "SamplerState pointSampler : register(s1);\n"
 				 "#define TARGET SV_TARGET\n"
@@ -366,6 +370,7 @@ int main(int argc, char **argv)
 				{"PSBackProjStats", "ps_5_0"},
 				{"PSCameraDenoise", "ps_5_0"},
 				{"PSUniversalEnhance", "ps_5_0"},
+				{"PSOrigBounds3x3", "ps_5_0"},
 			};
 
 			for (size_t i = 0; i < sizeof(shaders) / sizeof(shaders[0]); ++i) {
