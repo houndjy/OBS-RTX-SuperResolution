@@ -11,6 +11,7 @@ uniform texture2d backproj_stats;
 uniform texture2d alpha_source;
 uniform float2 src_size;
 uniform float2 inv_src_size;
+uniform float2 inv_dst_size;
 uniform float multiplier;
 uniform float sdr_white_nits;
 uniform float preserve_alpha;
@@ -21,6 +22,9 @@ uniform float detail_core;
 uniform float overshoot_limit;
 uniform float backproj_strength;
 uniform float skin_protect;
+uniform float denoise_strength;
+uniform float sharpen_strength;
+uniform float clarity_strength;
 uniform float diag_mode;
 
 sampler_state texSampler {
@@ -199,7 +203,7 @@ void SampleOrigCatmullRomAndMinMax3x3(float2 uv, float orig_multiplier, bool in_
 float4 ApplyCompareSplit(float2 uv, float4 upscaled_rgba, float orig_multiplier, bool in_linear)
 {
 	/* Fast-path bypass: zero extra texture fetches when all post/diag tools are inactive */
-	if (backproj_strength <= 0.001 && detail_control < 0.5 && detail_blend >= 0.999 &&
+	if (backproj_strength <= 0.001 && detail_control < 0.5 && abs(detail_blend - 1.0) <= 0.001 &&
 	    diag_mode < 0.5 && compare_split <= 0.001)
 		return upscaled_rgba;
 
@@ -217,7 +221,7 @@ float4 ApplyCompareSplit(float2 uv, float4 upscaled_rgba, float orig_multiplier,
 		upscaled_rgba = float4(bp_out * out_a, out_a);
 	}
 
-	/* Step 2: Universal Detail Control (Catmull-Rom Base + Luma Coring + Skin Protection + Original 3x3 Limiter) */
+	/* Step 2: Universal Detail Control (Catmull-Rom Base + Luma Coring + Skin Protection + 0-200% Extrapolation + Original 3x3 Limiter) */
 	float3 base_perc = ai_perc;
 	float mn_y = 0.0;
 	float mx_y = 1.0;
@@ -231,36 +235,55 @@ float4 ApplyCompareSplit(float2 uv, float4 upscaled_rgba, float orig_multiplier,
 		if (detail_control >= 0.5) {
 			float skin_m = (skin_protect > 0.001) ? (ComputeSkinMask(base_perc) * saturate(skin_protect)) : 0.0;
 			float eff_core = max(detail_core, 0.0) * (1.0 + 1.5 * skin_m);
-			float eff_strength = saturate(detail_blend) * (1.0 - 0.55 * skin_m);
+			float db = clamp(detail_blend, 0.0, 2.0);
+			/* Continuous strength curve across [0..2]: skin softens gently while non-skin extrapolates neural detail */
+			float eff_strength = (db <= 1.0)
+						     ? (db * (1.0 - 0.45 * skin_m))
+						     : ((1.0 - 0.45 * skin_m) + (db - 1.0) * (1.0 - 0.85 * skin_m));
 
 			float y_ai = Luma709(ai_perc);
 			float y_base = Luma709(base_perc);
 			float d = y_ai - y_base;
 			float d_c = sign(d) * max(abs(d) - eff_core, 0.0);
 			float lim = max(overshoot_limit, 0.0);
-			float y_clamped = clamp(y_base + d_c, mn_y - lim, mx_y + lim);
-			float y_out = lerp(y_base, y_clamped, eff_strength);
+			float y_raw = y_base + d_c * eff_strength;
+			float y_out = clamp(y_raw, mn_y - lim, mx_y + lim);
 
-			float3 rgb_blend_perc = lerp(base_perc, ai_perc, eff_strength);
+			float chroma_w = min(eff_strength, 1.0);
+			float3 rgb_blend_perc = lerp(base_perc, ai_perc, chroma_w);
 			float y_blend = Luma709(rgb_blend_perc);
-			float3 final_perc = max(rgb_blend_perc + (y_out - y_blend), float3(0.0, 0.0, 0.0));
+			float3 final_perc = saturate(rgb_blend_perc + (y_out - y_blend));
 			ai_perc = final_perc;
 			float3 final_out = FromPerceptual(final_perc, in_linear);
 			upscaled_rgba = float4(final_out * out_a, out_a);
-		} else if (detail_blend < 0.999) {
-			float3 blended_perc = lerp(base_perc, ai_perc, saturate(detail_blend));
+		} else if (abs(detail_blend - 1.0) > 0.001) {
+			float db = clamp(detail_blend, 0.0, 2.0);
+			float3 blended_perc;
+			if (db <= 1.0) {
+				blended_perc = lerp(base_perc, ai_perc, db);
+			} else {
+				float dy = (Luma709(ai_perc) - Luma709(base_perc)) * (db - 1.0);
+				blended_perc = saturate(ai_perc + dy);
+			}
 			ai_perc = blended_perc;
 			float3 final_out = FromPerceptual(blended_perc, in_linear);
 			upscaled_rgba = float4(final_out * out_a, out_a);
 		}
-	} else if (detail_blend < 0.999) {
+	} else if (abs(detail_blend - 1.0) > 0.001) {
 		float4 orig_b = alpha_source.Sample(texSampler, uv);
-		orig_b.rgb *= orig_multiplier;
-		if (preserve_alpha <= 0.5)
-			orig_b.a = 1.0;
-		upscaled_rgba = lerp(orig_b, upscaled_rgba, saturate(detail_blend));
-		ai_rgb = (out_a > 0.001) ? (upscaled_rgba.rgb / out_a) : upscaled_rgba.rgb;
-		ai_perc = ToPerceptual(ai_rgb, in_linear);
+		float3 orig_b_rgb = ((orig_b.a > 0.001) ? (orig_b.rgb / orig_b.a) : orig_b.rgb) * orig_multiplier;
+		float3 orig_b_perc = ToPerceptual(orig_b_rgb, in_linear);
+		float db = clamp(detail_blend, 0.0, 2.0);
+		float3 blended_perc;
+		if (db <= 1.0) {
+			blended_perc = lerp(orig_b_perc, ai_perc, db);
+		} else {
+			float dy = (Luma709(ai_perc) - Luma709(orig_b_perc)) * (db - 1.0);
+			blended_perc = saturate(ai_perc + dy);
+		}
+		ai_perc = blended_perc;
+		float3 final_out = FromPerceptual(blended_perc, in_linear);
+		upscaled_rgba = float4(final_out * out_a, out_a);
 	}
 
 	/* Diagnostic Mode 3: YCbCr Skin-Tone Protection Mask Preview */
@@ -505,6 +528,143 @@ float4 PSBackProjStats(FragData f_in) : TARGET
 	return float4(err, r_gain - 1.0, mu_h, 0.0);
 }
 
+/* -------------------- Camera Edge-Preserving Pre-Denoise (Source Resolution) -------------------- */
+
+/*
+ * Fast 3x3 Bilateral Edge-Preserving Spatial Denoise in perceptual sRGB space.
+ * Runs at input resolution (e.g. 1080p) before upscaling so camera ISO grain in
+ * skin & shadows is suppressed without blurring eyes, hair, or high-contrast edges.
+ */
+float4 PSCameraDenoise(FragData f_in) : TARGET
+{
+	float4 center = image.Sample(texSampler, f_in.uv);
+	float s = saturate(denoise_strength);
+	if (s <= 0.001)
+		return center;
+
+	float y_c = Luma709(center.rgb);
+	float sigma_r = lerp(0.018, 0.075, s);
+	float inv_2sr2 = 0.5 / (sigma_r * sigma_r);
+
+	float3 acc = center.rgb;
+	float w_sum = 1.0;
+
+	for (int j = -1; j <= 1; ++j) {
+		for (int i = -1; i <= 1; ++i) {
+			if (i == 0 && j == 0)
+				continue;
+			float3 tap = image.Sample(texSampler, f_in.uv + float2(float(i), float(j)) * inv_src_size).rgb;
+			float dy = Luma709(tap) - y_c;
+			float3 dc = tap - center.rgb;
+			float dist2 = dy * dy * 0.7 + dot(dc, dc) * 0.1;
+			float w_sp = ((i == 0 || j == 0) ? 0.65 : 0.40);
+			float w = w_sp * exp(-dist2 * inv_2sr2);
+			acc += tap * w;
+			w_sum += w;
+		}
+	}
+
+	float3 denoised = acc / max(w_sum, 0.0001);
+	return float4(saturate(lerp(center.rgb, denoised, s)), center.a);
+}
+
+/* -------------------- Universal 2-Radius Adaptive RCAS + Local Clarity (All Backends) -------------------- */
+
+float3 EvalRCASRing(float3 c, float3 n, float3 s, float3 w, float3 e, float amount)
+{
+	float3 min_all = min(min(min(n, s), min(w, e)), c);
+	float3 max_all = max(max(max(n, s), max(w, e)), c);
+
+	float3 hit_min = min_all / max(max_all * 4.0, float3(0.0001, 0.0001, 0.0001));
+	float3 hit_max = (float3(1.0, 1.0, 1.0) - max_all) /
+			 min(float3(4.0, 4.0, 4.0) * min_all - float3(4.0, 4.0, 4.0),
+			     float3(-0.0001, -0.0001, -0.0001));
+	float3 lobe_rgb = max(-hit_min, hit_max);
+	float lobe = clamp(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), -0.22, 0.0);
+
+	/* AMD FidelityFX FSR_RCAS_DENOISE: attenuate sharpening on isolated camera grain */
+	float l_c = Luma709(c);
+	float l_n = Luma709(n);
+	float l_s = Luma709(s);
+	float l_w = Luma709(w);
+	float l_e = Luma709(e);
+	float l_min = min(min(min(l_n, l_s), min(l_w, l_e)), l_c);
+	float l_max = max(max(max(l_n, l_s), max(l_w, l_e)), l_c);
+	float nz = saturate(abs(0.25 * (l_n + l_s + l_w + l_e) - l_c) / max(l_max - l_min, 0.0001));
+	float denoise_scale = 1.0 - 0.5 * nz;
+
+	float w_rcas = lobe * saturate(amount) * denoise_scale;
+	return saturate((w_rcas * (n + s + w + e) + c) / (1.0 + 4.0 * w_rcas));
+}
+
+/*
+ * Universal Post-Upscale Enhancement Pass (Output Resolution, Perceptual sRGB):
+ *   1. Dual-Radius Adaptive RCAS (1px fine micro-edge + 2px 1080p-to-4K edge transition)
+ *   2. Luma-Only Local Clarity / Micro-Contrast (restores lens depth without color shift)
+ *   3. Automatic YCbCr Skin-Tone attenuation so faces stay smooth while eyes/hair/clothes pop.
+ */
+float4 PSUniversalEnhance(FragData f_in) : TARGET
+{
+	float4 center = image.Sample(texSampler, f_in.uv);
+	float sh = saturate(sharpen_strength);
+	float cl = saturate(clarity_strength);
+	if (sh <= 0.001 && cl <= 0.001)
+		return center;
+
+	float3 rgb = saturate(center.rgb);
+	float skin_m = (skin_protect > 0.001) ? (ComputeSkinMask(rgb) * saturate(skin_protect)) : 0.0;
+
+	/* 1. Dual-Radius Adaptive RCAS (1px fine + 2px 1080p-edge width) */
+	if (sh > 0.001) {
+		float eff_sh = sh * (1.0 - 0.55 * skin_m);
+		float2 dx1 = float2(inv_dst_size.x, 0.0);
+		float2 dy1 = float2(0.0, inv_dst_size.y);
+		float3 n1 = image.Sample(texSampler, f_in.uv - dy1).rgb;
+		float3 s1 = image.Sample(texSampler, f_in.uv + dy1).rgb;
+		float3 w1 = image.Sample(texSampler, f_in.uv - dx1).rgb;
+		float3 e1 = image.Sample(texSampler, f_in.uv + dx1).rgb;
+		float3 sharp_fine = EvalRCASRing(rgb, n1, s1, w1, e1, eff_sh);
+
+		float2 dx2 = dx1 * 2.0;
+		float2 dy2 = dy1 * 2.0;
+		float3 n2 = image.Sample(texSampler, f_in.uv - dy2).rgb;
+		float3 s2 = image.Sample(texSampler, f_in.uv + dy2).rgb;
+		float3 w2 = image.Sample(texSampler, f_in.uv - dx2).rgb;
+		float3 e2 = image.Sample(texSampler, f_in.uv + dx2).rgb;
+		float3 sharp_med = EvalRCASRing(rgb, n2, s2, w2, e2, eff_sh);
+
+		rgb = saturate(0.45 * sharp_fine + 0.55 * sharp_med);
+	}
+
+	/* 2. Luma-Only Local Clarity / Micro-Contrast (noise-cored + highlight-safe + skin-protected) */
+	if (cl > 0.001) {
+		float2 r_card = inv_dst_size * 3.0;
+		float2 r_diag = inv_dst_size * 2.5;
+		float y_loc = 0.0;
+		y_loc += Luma709(image.Sample(texSampler, f_in.uv + float2( r_card.x,  0.0)).rgb);
+		y_loc += Luma709(image.Sample(texSampler, f_in.uv + float2(-r_card.x,  0.0)).rgb);
+		y_loc += Luma709(image.Sample(texSampler, f_in.uv + float2( 0.0,  r_card.y)).rgb);
+		y_loc += Luma709(image.Sample(texSampler, f_in.uv + float2( 0.0, -r_card.y)).rgb);
+		y_loc += Luma709(image.Sample(texSampler, f_in.uv + float2( r_diag.x,  r_diag.y)).rgb);
+		y_loc += Luma709(image.Sample(texSampler, f_in.uv + float2(-r_diag.x,  r_diag.y)).rgb);
+		y_loc += Luma709(image.Sample(texSampler, f_in.uv + float2( r_diag.x, -r_diag.y)).rgb);
+		y_loc += Luma709(image.Sample(texSampler, f_in.uv + float2(-r_diag.x, -r_diag.y)).rgb);
+		y_loc *= 0.125;
+
+		float y_cur = Luma709(rgb);
+		float lc = y_cur - y_loc;
+		float core = max(detail_core, 0.004) * (1.0 + 1.5 * skin_m);
+		float lc_c = sign(lc) * max(abs(lc) - core, 0.0);
+		/* Soft saturation curve prevents black crush & highlight clipping */
+		float lc_soft = lc_c / (1.0 + abs(lc_c) * 6.0);
+		float midtone_w = smoothstep(0.03, 0.14, y_cur) * (1.0 - smoothstep(0.86, 0.97, y_cur));
+		float delta_y = lc_soft * cl * 0.55 * midtone_w * (1.0 - 0.65 * skin_m);
+		rgb = saturate(rgb + delta_y);
+	}
+
+	return float4(rgb, center.a);
+}
+
 /* -------------------- Techniques -------------------- */
 
 technique Draw
@@ -657,5 +817,23 @@ technique BackProjStats
 	{
 		vertex_shader = VSDefault(v_in);
 		pixel_shader  = PSBackProjStats(f_in);
+	}
+}
+
+technique CameraDenoise
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSCameraDenoise(f_in);
+	}
+}
+
+technique UniversalEnhance
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSUniversalEnhance(f_in);
 	}
 }
