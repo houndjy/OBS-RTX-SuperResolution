@@ -59,17 +59,34 @@ static const uint32_t nv_maxine_resolutions[S_SCALE_MAXINE_N][2][2] = {
 #define FLEX_UPSCALE_MAX_WIDTH  7680u
 #define FLEX_UPSCALE_MAX_HEIGHT 4320u
 
+/*
+ * Neural 2x CNN backends (FSRCNNX 8ch/16ch, ArtCNN C4F16) allocate up to 13 FP16 feature maps
+ * at input size + 2x output RT. Cap input at 2560x1440 and output at 4096x2160 to guarantee
+ * safe VRAM budgets and prevent accidental 4K->8K / 16K Windows WDDM 2-second TDR resets.
+ */
+#define CNN_UPSCALE_MAX_IN_WIDTH   2560u
+#define CNN_UPSCALE_MAX_IN_HEIGHT  1440u
+#define CNN_UPSCALE_MAX_OUT_WIDTH  4096u
+#define CNN_UPSCALE_MAX_OUT_HEIGHT 2160u
+
+static inline bool rtx_backend_is_cnn(int type)
+{
+	return (type == S_TYPE_FSRCNNX || type == S_TYPE_FSRCNNX16 ||
+		type == S_TYPE_ARTCNN_C4F16);
+}
+
 static inline bool rtx_backend_supports_arbitrary_scale(int type)
 {
 	return (type == S_TYPE_D3D11_VSR || type == S_TYPE_NIS_SHADER ||
-		type == S_TYPE_METALFX || type == S_TYPE_FSRCNNX ||
-		type == S_TYPE_FSRCNNX16 || type == S_TYPE_ARTCNN_C4F16);
+		type == S_TYPE_METALFX || rtx_backend_is_cnn(type));
 }
 
 static inline uint32_t rtx_align_even(uint32_t v)
 {
 	if (v < 2u)
 		return 2u;
+	if (v >= 0xFFFFFFFEu)
+		return 0xFFFFFFFEu;
 	return (v + 1u) & ~1u;
 }
 
@@ -123,33 +140,44 @@ static inline void rtx_compute_output_size(int type, int scale_mode, uint32_t in
 					    : (scale_mode == S_SCALE_TARGET_1440 ? 1440u : 2160u);
 		if (flex) {
 			double aspect = (double)in_w / (double)in_h;
+			double w_calc = target_h * aspect + 0.5;
+			if (w_calc < 2.0)
+				w_calc = 2.0;
+			if (w_calc > 65536.0)
+				w_calc = 65536.0;
 			*out_h = target_h;
-			*out_w = rtx_align_even((uint32_t)(target_h * aspect + 0.5));
+			*out_w = rtx_align_even((uint32_t)w_calc);
 			return;
 		}
 		/* For Maxine, snap to exact supported ratio if target_h matches one (1x, 4/3, 1.5x, 2x, 3x, 4x) */
-		if (target_h == in_h) {
+		if ((uint64_t)target_h == (uint64_t)in_h) {
 			factor = 1.0;
-		} else if (3u * target_h == 4u * in_h) {
+		} else if (3ull * (uint64_t)target_h == 4ull * (uint64_t)in_h) {
 			factor = 4.0 / 3.0;
-		} else if (2u * target_h == 3u * in_h) {
+		} else if (2ull * (uint64_t)target_h == 3ull * (uint64_t)in_h) {
 			factor = 1.5;
-		} else if (target_h == 2u * in_h) {
+		} else if ((uint64_t)target_h == 2ull * (uint64_t)in_h) {
 			factor = 2.0;
-		} else if (target_h == 3u * in_h) {
+		} else if ((uint64_t)target_h == 3ull * (uint64_t)in_h) {
 			factor = 3.0;
-		} else if (target_h == 4u * in_h) {
+		} else if ((uint64_t)target_h == 4ull * (uint64_t)in_h) {
 			factor = 4.0;
 		} else {
 			double aspect = (double)in_w / (double)in_h;
+			double w_calc = target_h * aspect + 0.5;
+			if (w_calc < 2.0)
+				w_calc = 2.0;
+			if (w_calc > (double)FLEX_UPSCALE_MAX_WIDTH)
+				w_calc = (double)FLEX_UPSCALE_MAX_WIDTH;
 			*out_h = target_h;
-			*out_w = (uint32_t)(target_h * aspect + 0.5);
+			*out_w = (uint32_t)w_calc;
 			return;
 		}
 		break;
 	}
 	case S_SCALE_CUSTOM:
-		if (custom_w >= FLEX_UPSCALE_MIN_WIDTH && custom_h >= FLEX_UPSCALE_MIN_HEIGHT) {
+		if (custom_w >= FLEX_UPSCALE_MIN_WIDTH && custom_h >= FLEX_UPSCALE_MIN_HEIGHT &&
+		    custom_w <= FLEX_UPSCALE_MAX_WIDTH && custom_h <= FLEX_UPSCALE_MAX_HEIGHT) {
 			*out_w = flex ? rtx_align_even(custom_w) : custom_w;
 			*out_h = flex ? rtx_align_even(custom_h) : custom_h;
 			return;
@@ -163,8 +191,18 @@ static inline void rtx_compute_output_size(int type, int scale_mode, uint32_t in
 		return;
 	}
 
-	*out_w = (uint32_t)((double)in_w * factor + 0.5);
-	*out_h = (uint32_t)((double)in_h * factor + 0.5);
+	double ow_f = (double)in_w * factor + 0.5;
+	double oh_f = (double)in_h * factor + 0.5;
+	if (ow_f < 2.0)
+		ow_f = 2.0;
+	if (oh_f < 2.0)
+		oh_f = 2.0;
+	if (ow_f > 65536.0)
+		ow_f = 65536.0;
+	if (oh_f > 65536.0)
+		oh_f = 65536.0;
+	*out_w = (uint32_t)ow_f;
+	*out_h = (uint32_t)oh_f;
 
 	if (flex) {
 		*out_w = rtx_align_even(*out_w);
@@ -177,17 +215,18 @@ static inline int rtx_infer_maxine_scale_bucket(uint32_t x1, uint32_t y1, uint32
 {
 	if (x1 == 0 || y1 == 0 || x2 == 0 || y2 == 0)
 		return -1;
-	if (x2 == x1 && y2 == y1)
+	uint64_t lx1 = x1, ly1 = y1, lx2 = x2, ly2 = y2;
+	if (lx2 == lx1 && ly2 == ly1)
 		return S_SCALE_NONE;
-	if (3ull * x2 == 4ull * x1 && 3ull * y2 == 4ull * y1)
+	if (3ull * lx2 == 4ull * lx1 && 3ull * ly2 == 4ull * ly1)
 		return S_SCALE_133x;
-	if (2ull * x2 == 3ull * x1 && 2ull * y2 == 3ull * y1)
+	if (2ull * lx2 == 3ull * lx1 && 2ull * ly2 == 3ull * ly1)
 		return S_SCALE_15x;
-	if (x2 == 2u * x1 && y2 == 2u * y1)
+	if (lx2 == 2ull * lx1 && ly2 == 2ull * ly1)
 		return S_SCALE_2x;
-	if (x2 == 3u * x1 && y2 == 3u * y1)
+	if (lx2 == 3ull * lx1 && ly2 == 3ull * ly1)
 		return S_SCALE_3x;
-	if (x2 == 4u * x1 && y2 == 4u * y1)
+	if (lx2 == 4ull * lx1 && ly2 == 4ull * ly1)
 		return S_SCALE_4x;
 	return -1;
 }
@@ -232,6 +271,19 @@ static inline bool rtx_validate_d3d11_vsr_size(uint32_t in_w, uint32_t in_h,
 	if (in_w > FLEX_UPSCALE_MAX_WIDTH || in_h > FLEX_UPSCALE_MAX_HEIGHT)
 		return false;
 	if (out_w > FLEX_UPSCALE_MAX_WIDTH || out_h > FLEX_UPSCALE_MAX_HEIGHT)
+		return false;
+	return true;
+}
+
+/* Validates neural CNN backend dimensions (guards VRAM & 2-second WDDM TDR limits) */
+static inline bool rtx_validate_cnn_size(uint32_t in_w, uint32_t in_h,
+					 uint32_t out_w, uint32_t out_h)
+{
+	if (!rtx_validate_d3d11_vsr_size(in_w, in_h, out_w, out_h))
+		return false;
+	if (in_w > CNN_UPSCALE_MAX_IN_WIDTH || in_h > CNN_UPSCALE_MAX_IN_HEIGHT)
+		return false;
+	if (out_w > CNN_UPSCALE_MAX_OUT_WIDTH || out_h > CNN_UPSCALE_MAX_OUT_HEIGHT)
 		return false;
 	return true;
 }

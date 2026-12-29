@@ -36,6 +36,7 @@ float3 rec2020_to_rec709(float3 v)
 
 float3 reinhard(float3 rgb)
 {
+	rgb = max(rgb, float3(0., 0., 0.));
 	rgb /= rgb + float3(1., 1., 1.);
 	rgb = pow(rgb, float3(1. / 2.4, 1. / 2.4, 1. / 2.4));
 	rgb = srgb_nonlinear_to_linear(rgb);
@@ -56,17 +57,18 @@ float st2084_to_linear_channel(float u)
 
 float eetf_0_Lmax(float maxRGB1_pq, float Lw, float Lmax)
 {
-	float Lw_pq = linear_to_st2084_channel(Lw / 10000.);
+	float Lw_pq = max(linear_to_st2084_channel(Lw / 10000.), 0.0001);
 	float E1 = saturate(maxRGB1_pq / Lw_pq); // Ensure normalization in case Lw is a lie
 	float maxLum = linear_to_st2084_channel(Lmax / 10000.) / Lw_pq;
 	float KS = (1.5 * maxLum) - 0.5;
 	float E2 = E1;
-	if (E1 > KS)
+	if (E1 > KS && KS < 0.9999)
 	{
-		float T = (E1 - KS) / (1. - KS);
+		float one_minus_ks = max(1. - KS, 0.0001);
+		float T = (E1 - KS) / one_minus_ks;
 		float Tsquared = T * T;
 		float Tcubed = Tsquared * T;
-		float P = (2. * Tcubed - 3. * Tsquared + 1.) * KS + (Tcubed - 2. * Tsquared + T) * (1. - KS) + (-2. * Tcubed + 3. * Tsquared) * maxLum;
+		float P = (2. * Tcubed - 3. * Tsquared + 1.) * KS + (Tcubed - 2. * Tsquared + T) * one_minus_ks + (-2. * Tcubed + 3. * Tsquared) * maxLum;
 		E2 = P;
 	}
 	float E3 = E2;

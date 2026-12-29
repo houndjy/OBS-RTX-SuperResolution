@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       create_release:
-        description: 'Create or update GitHub Release (tag v2.5.0 if not on a tag)'
+        description: 'Create or update GitHub Release (tag v2.5.1 if not on a tag)'
         required: false
         default: 'true'
 
@@ -17,7 +17,7 @@ permissions:
 env:
   OBS_VERSION: '33.0.3'
   PLUGIN_NAME: 'rtx-superresolution'
-  PLUGIN_VERSION: '2.5.0'
+  PLUGIN_VERSION: '2.5.1'
 
 jobs:
   build-windows-x64:
@@ -175,8 +175,8 @@ jobs:
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleName</key><string>rtx-superresolution</string>
             <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>2.5.0</string>
-            <key>CFBundleVersion</key><string>2.5.0</string>
+            <key>CFBundleShortVersionString</key><string>2.5.1</string>
+            <key>CFBundleVersion</key><string>2.5.1</string>
             <key>LSMinimumSystemVersion</key><string>13.0</string>
           </dict>
           </plist>
@@ -269,6 +269,15 @@ jobs:
             - **macOS Apple Silicon (Manual ZIP)**: `OBS-RTX-SuperResolution-${{ env.PLUGIN_VERSION }}-macos-arm64-obs33.zip`
 
             ### Highlights
+            - **v2.5.1 Broadcast Stability & Memory Hardening Release**:
+              - **Lazy Backend Shader Loading & Zero-RT Default**: Compiles only the lightweight composite shader on filter add and lazy-loads only the selected engine's `.effect` on first use (eliminates the 99-shader / 200 KB HLSL compile & shader-cache spike when adding the filter), with `BackProj = 0%` default activating the v2.5 zero-RT fast-path out of the box (-33 MB 4K VRAM, -21.8% post-pass GPU time).
+              - **Eliminated `gs_effect_t` Dangling Texture UAF**: Always clears all effect texture parameters before destroying RTs and unconditionally binds live textures to `backproj_stats` / `orig_bounds` / neural `tex1..4` slots (prevents OBS D3D11/OpenGL/Metal use-after-free on resize or toggle).
+              - **Fixed CUDA-D3D11 Interop Unregister Ordering**: Unregisters all `NvCVImage` wrappers (`src_img`, `ar_out_img`, `dst_img`) *before* destroying underlying D3D11 textures in `alloc_obs_textures()`.
+              - **Eliminated UI ↔ Video ↔ Graphics Thread Races & Shutdown Leaks**: Separated mutex-protected `pending → active` settings snapshot on the graphics thread, made `got_new_frame` / VSR status / globals atomic, switched `destroy()` to synchronous `obs_enter_graphics()` cleanup, and guarded Properties callbacks with `obs_weak_source_t*`.
+              - **Prevented 4K→8K / 16K VRAM & WDDM TDR Bombs**: Capped neural CNN (`FSRCNNX` / `ArtCNN`) input at `2560×1440` and output at `4096×2160`, and bypassed 2× neural passes when output ≤ input size.
+              - **Eliminated D3D11 Simultaneous SRV + VPOV/CUDA Hazard & Immediate VRAM Reclamation**: Unbinds OBS PS texture slots before `VideoProcessorBlt` / `NvCVImage_MapResource`, immediately frees `d3d11_vsr` (~257 MB + hardware VSR slot), `metalfx`, Maxine staging buffers, and unused optional RTs (`denoise`, `enhance`, `backproj`, `orig_bounds`) when switched away or disabled.
+              - **DeckLink & Async 30fps Camera Efficiency**: Skips redundant `CameraDenoise` and 4K post-passes on duplicate frames for `OBS_SOURCE_ASYNC` sources on a 60fps canvas.
+              - **Hardened `d3d11-vsr.c`, `nv-sdk-proxy.c`, `metalfx-scaler.m` & Shaders**: AddRef-backed D3D11 view cache (eliminates pointer-reuse ABA hazard), `CopySubresourceRegion` for mipped/arrayed inputs, `INIT_ONCE` + atomic proxy resolution, macOS `glFinish` / `gs_flush` / sRGB MetalFX & OpenGL single-sampler fixes, and scRGB/PQ shader NaN & div-by-zero guards.
             - **v2.5.0 Simplified Broadcast UI, Performance-Ranked Engines & 4K Shader Optimization**:
               - **Simplified 2-Tier OBS Filter Menu (7 Essential Controls + 3 Collapsible Advanced Groups)**: Default view shows only Preset, Engine, Output Scale, Sharpness, Skin-Tone Protection, Before/After Split, and `Show Advanced Tuning Controls` (default OFF). Hiding advanced groups never disables active preset values, and all existing user settings remain 100% backward-compatible.
               - **Performance-Ranked Engine Dropdown (macOS Separate)**: Ordered from highest reconstruction quality to lightest (`ArtCNN C4F16` → `FSRCNNX 16ch` → `Maxine AI` → `RTX VSR` → `FSRCNNX 8ch` → `Maxine Up` → `NIS+RCAS` → `None`), with `[macOS Only] Apple MetalFX` cleanly separated at the top on Apple Silicon.

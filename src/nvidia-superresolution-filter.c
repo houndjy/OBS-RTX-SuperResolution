@@ -31,21 +31,40 @@ static inline void rtx_atomic_set(rtx_atomic_flag_t *flag, bool val)
 {
 	InterlockedExchange(flag, val ? 1L : 0L);
 }
-static inline bool rtx_atomic_get(rtx_atomic_flag_t *flag)
+static inline bool rtx_atomic_get(const rtx_atomic_flag_t *flag)
 {
-	return InterlockedCompareExchange(flag, 0L, 0L) != 0L;
+	return InterlockedCompareExchange((volatile LONG *)flag, 0L, 0L) != 0L;
 }
+static inline bool rtx_atomic_swap(rtx_atomic_flag_t *flag, bool val)
+{
+	return InterlockedExchange(flag, val ? 1L : 0L) != 0L;
+}
+typedef CRITICAL_SECTION rtx_mutex_t;
+static inline void rtx_mutex_init(rtx_mutex_t *m) { InitializeCriticalSection(m); }
+static inline void rtx_mutex_destroy(rtx_mutex_t *m) { DeleteCriticalSection(m); }
+static inline void rtx_mutex_lock(rtx_mutex_t *m) { EnterCriticalSection(m); }
+static inline void rtx_mutex_unlock(rtx_mutex_t *m) { LeaveCriticalSection(m); }
 #else
 #include <stdatomic.h>
+#include <pthread.h>
 typedef _Atomic bool rtx_atomic_flag_t;
 static inline void rtx_atomic_set(rtx_atomic_flag_t *flag, bool val)
 {
 	atomic_store(flag, val);
 }
-static inline bool rtx_atomic_get(rtx_atomic_flag_t *flag)
+static inline bool rtx_atomic_get(const rtx_atomic_flag_t *flag)
 {
-	return atomic_load(flag);
+	return atomic_load((_Atomic bool *)flag);
 }
+static inline bool rtx_atomic_swap(rtx_atomic_flag_t *flag, bool val)
+{
+	return atomic_exchange(flag, val);
+}
+typedef pthread_mutex_t rtx_mutex_t;
+static inline void rtx_mutex_init(rtx_mutex_t *m) { pthread_mutex_init(m, NULL); }
+static inline void rtx_mutex_destroy(rtx_mutex_t *m) { pthread_mutex_destroy(m); }
+static inline void rtx_mutex_lock(rtx_mutex_t *m) { pthread_mutex_lock(m); }
+static inline void rtx_mutex_unlock(rtx_mutex_t *m) { pthread_mutex_unlock(m); }
 #endif
 
 #ifdef __APPLE__
@@ -213,16 +232,28 @@ static inline bool rtx_atomic_get(rtx_atomic_flag_t *flag)
 #ifdef _WIN32
 static bool g_nvvfx_loaded = false;
 static bool g_nvvfx_supports_up = false;
-static bool g_d3d11_vsr_supported = false;
+static rtx_atomic_flag_t g_d3d11_vsr_supported = 0;
 #endif
 static bool g_nvvfx_supports_ar = false;
 static bool g_nvvfx_supports_sr = false;
-static bool g_d3d11_vsr_ai_verified = false;
-static bool g_d3d11_truehdr_supported = false;
+static rtx_atomic_flag_t g_d3d11_vsr_ai_verified = 0;
+static rtx_atomic_flag_t g_d3d11_truehdr_supported = 0;
 #ifdef __APPLE__
 static bool g_metalfx_supported = false;
 #endif
 static char g_gpu_name[128] = "Unknown GPU";
+
+static inline float get_safe_sdr_white_level(void)
+{
+	float w = obs_get_video_sdr_white_level();
+	return (w >= 80.0f) ? w : 80.0f;
+}
+
+static inline void unbind_obs_ps_textures(void)
+{
+	for (int i = 0; i < 8; ++i)
+		gs_load_texture(NULL, i);
+}
 
 /* ---------------- Filter Instance Struct ---------------- */
 
@@ -232,8 +263,42 @@ enum output_tex_kind {
 	OUT_TEX_HDR_PQ     = 2  /* GS_R10G10B10A2 (ST.2084 PQ Rec.2020 from TrueHDR) */
 };
 
+struct nv_sr_settings {
+	int type;
+	int preset;
+	int scale;
+	uint32_t custom_w;
+	uint32_t custom_h;
+	bool enable_truehdr;
+	bool preserve_alpha;
+	float camera_denoise;
+	float clarity;
+	bool detail_control;
+	float detail_blend;
+	float detail_core;
+	float overshoot_limit;
+	float backproj_strength;
+	float skin_protect;
+	bool chroma_bicubic;
+	float compare_split;
+	int diag_mode;
+	bool apply_ar;
+	int ar_mode;
+	int sr_mode;
+	float strength;
+};
+
 struct nv_superresolution_data {
 	rtx_atomic_flag_t processing_stopped;
+	rtx_atomic_flag_t got_new_frame;
+	rtx_atomic_flag_t reactivated;
+	rtx_atomic_flag_t vsr_live_active;
+	rtx_atomic_flag_t ui_invalid_sr;
+	rtx_atomic_flag_t ui_invalid_ar;
+	rtx_mutex_t settings_mutex;
+	struct nv_sr_settings pending;
+	bool settings_dirty;
+	bool post_params_dirty;
 	obs_source_t *context;
 
 	bool processed_frame;
@@ -243,12 +308,11 @@ struct nv_superresolution_data {
 	bool invalid_ar_size;
 	bool invalid_sr_size;
 	bool show_size_error;
-	bool got_new_frame;
 	bool are_images_allocated;
 	bool destroying;
 	uint32_t vsr_err_count;
 
-	/* User settings */
+	/* Active user settings (owned exclusively by graphics thread after sync_pending_settings) */
 	int type;
 	int preset;
 	int scale;
@@ -320,6 +384,10 @@ struct nv_superresolution_data {
 	gs_effect_t *fsrcnnx_effect;
 	gs_effect_t *fsrcnnx16_effect;
 	gs_effect_t *artcnn_effect;
+	bool tried_nis_effect;
+	bool tried_fx_effect;
+	bool tried_fx16_effect;
+	bool tried_art_effect;
 
 	gs_texrender_t *render;
 	gs_texrender_t *render_unorm;
@@ -667,7 +735,7 @@ static enum output_tex_kind decide_output_tex_kind(const struct nv_superresoluti
 	bool input_is_hdr = (filter->space == GS_CS_709_EXTENDED || filter->space == GS_CS_709_SCRGB);
 
 	if (filter->type == S_TYPE_D3D11_VSR) {
-		if (filter->enable_truehdr && g_d3d11_truehdr_supported && !input_is_hdr)
+		if (filter->enable_truehdr && rtx_atomic_get(&g_d3d11_truehdr_supported) && !input_is_hdr)
 			return OUT_TEX_HDR_PQ;
 		/*
 		 * Note: NVIDIA D3D11 VideoProcessor does NOT support DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -680,6 +748,57 @@ static enum output_tex_kind decide_output_tex_kind(const struct nv_superresoluti
 			return OUT_TEX_HDR_LINEAR;
 	}
 	return OUT_TEX_UNORM_SRGB;
+}
+
+/* Clears all gs_effect texture params to NULL before destroying textures to prevent libobs UAF */
+static void clear_effect_texture_params(struct nv_superresolution_data *filter)
+{
+	if (!filter)
+		return;
+	if (filter->image_param)
+		gs_effect_set_texture(filter->image_param, NULL);
+	if (filter->upscaled_param)
+		gs_effect_set_texture(filter->upscaled_param, NULL);
+	if (filter->alpha_source_param)
+		gs_effect_set_texture(filter->alpha_source_param, NULL);
+	if (filter->backproj_stats_param)
+		gs_effect_set_texture(filter->backproj_stats_param, NULL);
+	if (filter->orig_bounds_param)
+		gs_effect_set_texture(filter->orig_bounds_param, NULL);
+
+	if (filter->nis_image_param)
+		gs_effect_set_texture(filter->nis_image_param, NULL);
+
+	if (filter->fx_tex0_param)
+		gs_effect_set_texture(filter->fx_tex0_param, NULL);
+	if (filter->fx_tex1_param)
+		gs_effect_set_texture(filter->fx_tex1_param, NULL);
+	if (filter->fx_tex2_param)
+		gs_effect_set_texture(filter->fx_tex2_param, NULL);
+
+	if (filter->fx16_tex0_param)
+		gs_effect_set_texture(filter->fx16_tex0_param, NULL);
+	if (filter->fx16_tex1_param)
+		gs_effect_set_texture(filter->fx16_tex1_param, NULL);
+	if (filter->fx16_tex2_param)
+		gs_effect_set_texture(filter->fx16_tex2_param, NULL);
+	if (filter->fx16_tex3_param)
+		gs_effect_set_texture(filter->fx16_tex3_param, NULL);
+	if (filter->fx16_tex4_param)
+		gs_effect_set_texture(filter->fx16_tex4_param, NULL);
+
+	if (filter->art_tex0_param)
+		gs_effect_set_texture(filter->art_tex0_param, NULL);
+	if (filter->art_tex1_param)
+		gs_effect_set_texture(filter->art_tex1_param, NULL);
+	if (filter->art_tex2_param)
+		gs_effect_set_texture(filter->art_tex2_param, NULL);
+	if (filter->art_tex3_param)
+		gs_effect_set_texture(filter->art_tex3_param, NULL);
+	if (filter->art_tex4_param)
+		gs_effect_set_texture(filter->art_tex4_param, NULL);
+
+	unbind_obs_ps_textures();
 }
 
 static void destroy_fsrcnnx_texrenders(struct nv_superresolution_data *filter)
@@ -703,9 +822,47 @@ static void destroy_fsrcnnx_texrenders(struct nv_superresolution_data *filter)
 
 static bool alloc_obs_textures(struct nv_superresolution_data *filter)
 {
+	/* Clear effect texture bindings FIRST so libobs never dereferences freed gs_texture_t* */
+	clear_effect_texture_params(filter);
+
 #ifdef _WIN32
-	if (filter->d3d11_vsr)
-		d3d11_vsr_reset_views(filter->d3d11_vsr);
+	/*
+	 * CRITICAL CUDA-D3D11 ordering: unregister ALL NvCVImage D3D11 wrappers BEFORE destroying
+	 * render_unorm, ar_texture, or scaled_texture!
+	 */
+	destroy_d3d11_nvcv_wrapper(&filter->src_img);
+	destroy_d3d11_nvcv_wrapper(&filter->ar_out_img);
+	destroy_d3d11_nvcv_wrapper(&filter->dst_img);
+
+	/* Release D3D11 VSR context immediately when switching away (frees ~257MB & hardware VSR slot) */
+	if (filter->d3d11_vsr) {
+		if (filter->type != S_TYPE_D3D11_VSR) {
+			d3d11_vsr_destroy(filter->d3d11_vsr);
+			filter->d3d11_vsr = NULL;
+			rtx_atomic_set(&filter->vsr_live_active, false);
+		} else {
+			d3d11_vsr_reset_views(filter->d3d11_vsr);
+		}
+	}
+
+	/* Release Maxine VRAM & CUDA stream when no longer using any Maxine feature */
+	if (g_nvvfx_loaded && !use_any_maxine(filter)) {
+		destroy_nvfx_bundle(&filter->ar_handle, &filter->gpu_ar_src_img, &filter->gpu_ar_dst_img);
+		destroy_nvfx_bundle(&filter->sr_handle, &filter->gpu_sr_src_img, &filter->gpu_sr_dst_img);
+		destroy_gpu_nvcv_image(&filter->gpu_dst_tmp_img);
+		destroy_gpu_nvcv_image(&filter->gpu_staging_img);
+		if (filter->stream) {
+			NvVFX_CudaStreamDestroy(filter->stream);
+			filter->stream = NULL;
+		}
+	}
+#endif
+
+#ifdef __APPLE__
+	if (filter->metalfx && filter->type != S_TYPE_METALFX) {
+		metalfx_destroy(filter->metalfx);
+		filter->metalfx = NULL;
+	}
 #endif
 
 	if (filter->render) {
@@ -773,9 +930,6 @@ static bool alloc_obs_textures(struct nv_superresolution_data *filter)
 	}
 
 #ifdef _WIN32
-	destroy_d3d11_nvcv_wrapper(&filter->ar_out_img);
-	destroy_d3d11_nvcv_wrapper(&filter->dst_img);
-
 	if (filter->ar_handle && (filter->type == S_TYPE_D3D11_VSR ||
 				  filter->type == S_TYPE_NIS_SHADER ||
 				  filter->type == S_TYPE_FSRCNNX ||
@@ -989,7 +1143,7 @@ static bool init_all_resources(struct nv_superresolution_data *filter)
 #endif
 
 	filter->are_images_allocated = true;
-	filter->got_new_frame = true;
+	rtx_atomic_set(&filter->got_new_frame, true);
 	return true;
 }
 
@@ -998,8 +1152,11 @@ static bool init_all_resources(struct nv_superresolution_data *filter)
 #ifdef _WIN32
 static bool run_maxine_pipeline(struct nv_superresolution_data *filter, NvCVImage *d3d_dst_img)
 {
-	if (!filter->src_img)
+	if (!filter->src_img || !d3d_dst_img)
 		return false;
+
+	/* Unbind OBS PS SRV slots before CUDA-D3D11 resource mapping */
+	unbind_obs_ps_textures();
 
 	NvCVImage *first_dst = NULL;
 	bool first_dst_is_f32 = false;
@@ -1102,16 +1259,18 @@ static bool run_d3d11_vsr_pipeline(struct nv_superresolution_data *filter)
 			.in_height = filter->height,
 			.out_width = filter->out_width,
 			.out_height = filter->out_height,
-			.enable_vsr = g_d3d11_vsr_supported,
+			.enable_vsr = rtx_atomic_get(&g_d3d11_vsr_supported),
 			.enable_truehdr = (filter->out_tex_kind == OUT_TEX_HDR_PQ),
 			.input_is_hdr_linear = (filter->out_tex_kind == OUT_TEX_HDR_LINEAR),
 		};
 		if (!d3d11_vsr_configure(filter->d3d11_vsr, &vp_params)) {
 			error("D3D11 VideoProcessor configure failed (HRESULT 0x%08lX)",
 			      (unsigned long)d3d11_vsr_last_hr(filter->d3d11_vsr));
+			rtx_atomic_set(&filter->vsr_live_active, false);
 			rtx_atomic_set(&filter->processing_stopped, true);
 			return false;
 		}
+		rtx_atomic_set(&filter->vsr_live_active, d3d11_vsr_is_vsr_active(filter->d3d11_vsr));
 		filter->reconfigure_hw_scaler = false;
 	}
 
@@ -1119,6 +1278,9 @@ static bool run_d3d11_vsr_pipeline(struct nv_superresolution_data *filter)
 	ID3D11Texture2D *out_d11 = (ID3D11Texture2D *)gs_texture_get_obj(filter->scaled_texture);
 	if (!in_d11 || !out_d11)
 		return false;
+
+	/* Unbind OBS PS SRV slots so scaled_texture is never bound as SRV + VPOV simultaneously */
+	unbind_obs_ps_textures();
 
 	if (!d3d11_vsr_process(filter->d3d11_vsr, in_d11, out_d11)) {
 		filter->vsr_err_count++;
@@ -1163,6 +1325,8 @@ static bool run_metalfx_pipeline(struct nv_superresolution_data *filter)
 
 	void *in_obj = gs_texture_get_obj(src_gs_tex);
 	void *out_obj = gs_texture_get_obj(filter->scaled_texture);
+	/* Flush OBS Metal/OpenGL command queue so src_gs_tex writes are visible to MetalFX */
+	gs_flush();
 	return metalfx_process(filter->metalfx, in_obj, out_obj);
 }
 #endif /* __APPLE__ */
@@ -1255,9 +1419,9 @@ static gs_texture_t *fsrcnnx_run_pass(struct nv_superresolution_data *filter,
 
 	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
 	gs_effect_set_texture(filter->fx_tex0_param, t0);
-	if (t1)
+	if (filter->fx_tex1_param)
 		gs_effect_set_texture(filter->fx_tex1_param, t1);
-	if (t2)
+	if (filter->fx_tex2_param)
 		gs_effect_set_texture(filter->fx_tex2_param, t2);
 	gs_effect_set_vec2(filter->fx_src_size_param, src_sz);
 	gs_effect_set_vec2(filter->fx_inv_src_param, inv_src);
@@ -1308,45 +1472,75 @@ static bool run_fsrcnnx_pipeline(struct nv_superresolution_data *filter)
 	gs_blend_state_push();
 	gs_enable_blending(false);
 
+	bool ok = false;
+	filter->fx_used_final = false;
+
+	/* Skip heavy 2x CNN when output is <= input size (e.g. Scale=None) */
+	if (filter->out_width <= iw && filter->out_height <= ih) {
+		gs_texture_t *fin = fsrcnnx_run_pass(filter, filter->fx_final, "ResampleRCAS",
+						     filter->out_width, filter->out_height,
+						     src_gs_tex, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+		ok = (fin != NULL);
+		filter->fx_used_final = ok;
+		goto done;
+	}
+	if (w2 > 5120u || h2 > 2880u)
+		goto done;
+
 	/* Pass 0: RGB -> BT.709 YCbCr+A */
 	gs_texture_t *luma = fsrcnnx_run_pass(filter, filter->fx_luma, "ExtractYCbCr", iw, ih,
 					      src_gs_tex, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!luma)
+		goto done;
 	/* Passes 1-2: 5x5 Feature Extraction (8 channels) */
 	gs_texture_t *f1 = fsrcnnx_run_pass(filter, filter->fx_feat1, "Feature1", iw, ih,
 					    luma, NULL, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *f2 = fsrcnnx_run_pass(filter, filter->fx_feat2, "Feature2", iw, ih,
 					    luma, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!f1 || !f2)
+		goto done;
 	/* Passes 3-10: 4 Non-Linear Mapping Layers (3x3 Conv + PReLU, 8 channels ping-pong) */
 	gs_texture_t *m1 = fsrcnnx_run_pass(filter, filter->fx_m1, "Map1_1", iw, ih,
 					    f1, f2, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m2 = fsrcnnx_run_pass(filter, filter->fx_m2, "Map1_2", iw, ih,
 					    f1, f2, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m1 || !m2)
+		goto done;
 	gs_texture_t *m3 = fsrcnnx_run_pass(filter, filter->fx_m3, "Map2_1", iw, ih,
 					    m1, m2, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m4 = fsrcnnx_run_pass(filter, filter->fx_m4, "Map2_2", iw, ih,
 					    m1, m2, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m3 || !m4)
+		goto done;
 	m1 = fsrcnnx_run_pass(filter, filter->fx_m1, "Map3_1", iw, ih,
 			      m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	m2 = fsrcnnx_run_pass(filter, filter->fx_m2, "Map3_2", iw, ih,
 			      m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m1 || !m2)
+		goto done;
 	m3 = fsrcnnx_run_pass(filter, filter->fx_m3, "Map4_1", iw, ih,
 			      m1, m2, NULL, &src_sz, &inv_src, &inv_dst);
 	m4 = fsrcnnx_run_pass(filter, filter->fx_m4, "Map4_2", iw, ih,
 			      m1, m2, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m3 || !m4)
+		goto done;
 	/* Passes 11-12: Residual Skip Connections (+ Feature1 / Feature2) */
 	gs_texture_t *r1 = fsrcnnx_run_pass(filter, filter->fx_m1, "Res1", iw, ih,
 					    m3, m4, f1, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *r2 = fsrcnnx_run_pass(filter, filter->fx_m2, "Res2", iw, ih,
 					    m3, m4, f2, &src_sz, &inv_src, &inv_dst);
+	if (!r1 || !r2)
+		goto done;
 	/* Pass 13: Sub-Pixel Convolution (4 packed 2x2 sub-pixels) */
 	gs_texture_t *sc = fsrcnnx_run_pass(filter, filter->fx_m3, "SubConv1", iw, ih,
 					    r1, r2, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!sc)
+		goto done;
 	/* Pass 14: 2x Sub-Pixel Shuffle Aggregation + BT.709 Chroma Reconstruction */
 	gs_texture_t *out2x = fsrcnnx_run_pass(filter, filter->fx_out2x, "Aggregate2x", w2, h2,
 					       sc, luma, NULL, &src_sz, &inv_src, &inv_dst);
 
-	bool ok = (out2x != NULL);
-	filter->fx_used_final = false;
+	ok = (out2x != NULL);
 
 	/* Pass 15 (optional): Arbitrary non-2x scale resample (Universal Enhance handles sharpening) */
 	if (ok && (filter->out_width != w2 || filter->out_height != h2)) {
@@ -1357,6 +1551,7 @@ static bool run_fsrcnnx_pipeline(struct nv_superresolution_data *filter)
 		filter->fx_used_final = ok;
 	}
 
+done:
 	gs_enable_blending(true);
 	gs_blend_state_pop();
 	gs_enable_framebuffer_srgb(prev_srgb);
@@ -1379,13 +1574,13 @@ static gs_texture_t *fsrcnnx16_run_pass(struct nv_superresolution_data *filter,
 
 	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
 	gs_effect_set_texture(filter->fx16_tex0_param, t0);
-	if (t1)
+	if (filter->fx16_tex1_param)
 		gs_effect_set_texture(filter->fx16_tex1_param, t1);
-	if (t2)
+	if (filter->fx16_tex2_param)
 		gs_effect_set_texture(filter->fx16_tex2_param, t2);
-	if (t3)
+	if (filter->fx16_tex3_param)
 		gs_effect_set_texture(filter->fx16_tex3_param, t3);
-	if (t4)
+	if (filter->fx16_tex4_param)
 		gs_effect_set_texture(filter->fx16_tex4_param, t4);
 	gs_effect_set_vec2(filter->fx16_src_size_param, src_sz);
 	gs_effect_set_vec2(filter->fx16_inv_src_param, inv_src);
@@ -1437,9 +1632,25 @@ static bool run_fsrcnnx16_pipeline(struct nv_superresolution_data *filter)
 	gs_blend_state_push();
 	gs_enable_blending(false);
 
+	bool ok = false;
+	filter->fx_used_final = false;
+
+	if (filter->out_width <= iw && filter->out_height <= ih) {
+		gs_texture_t *fin = fsrcnnx16_run_pass(filter, filter->fx_final, "ResampleRCAS",
+						       filter->out_width, filter->out_height,
+						       src_gs_tex, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+		ok = (fin != NULL);
+		filter->fx_used_final = ok;
+		goto done;
+	}
+	if (w2 > 5120u || h2 > 2880u)
+		goto done;
+
 	/* Pass 0: RGB -> BT.709 YCbCr+A */
 	gs_texture_t *luma = fsrcnnx16_run_pass(filter, filter->fx_luma, "ExtractYCbCr", iw, ih,
 						src_gs_tex, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!luma)
+		goto done;
 	/* Passes 1-4: 5x5 Feature Extraction (16 channels = 4x RGBA16F) */
 	gs_texture_t *f1 = fsrcnnx16_run_pass(filter, filter->fx_feat1, "Feature1", iw, ih,
 					      luma, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
@@ -1449,42 +1660,55 @@ static bool run_fsrcnnx16_pipeline(struct nv_superresolution_data *filter)
 					      luma, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *f4 = fsrcnnx16_run_pass(filter, filter->fx_feat4, "Feature4", iw, ih,
 					      luma, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!f1 || !f2 || !f3 || !f4)
+		goto done;
 	/* Passes 5-20: 4 Non-Linear Mapping Layers (3x3 Conv + PReLU, 16 channels ping-pong) */
 	gs_texture_t *m1 = fsrcnnx16_run_pass(filter, filter->fx_m1, "Map1_1", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m2 = fsrcnnx16_run_pass(filter, filter->fx_m2, "Map1_2", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m3 = fsrcnnx16_run_pass(filter, filter->fx_m3, "Map1_3", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m4 = fsrcnnx16_run_pass(filter, filter->fx_m4, "Map1_4", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m1 || !m2 || !m3 || !m4)
+		goto done;
 
 	gs_texture_t *m5 = fsrcnnx16_run_pass(filter, filter->fx_m5, "Map2_1", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m6 = fsrcnnx16_run_pass(filter, filter->fx_m6, "Map2_2", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m7 = fsrcnnx16_run_pass(filter, filter->fx_m7, "Map2_3", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m8 = fsrcnnx16_run_pass(filter, filter->fx_m8, "Map2_4", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m5 || !m6 || !m7 || !m8)
+		goto done;
 
 	m1 = fsrcnnx16_run_pass(filter, filter->fx_m1, "Map3_1", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
 	m2 = fsrcnnx16_run_pass(filter, filter->fx_m2, "Map3_2", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
 	m3 = fsrcnnx16_run_pass(filter, filter->fx_m3, "Map3_3", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
 	m4 = fsrcnnx16_run_pass(filter, filter->fx_m4, "Map3_4", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m1 || !m2 || !m3 || !m4)
+		goto done;
 
 	m5 = fsrcnnx16_run_pass(filter, filter->fx_m5, "Map4_1", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	m6 = fsrcnnx16_run_pass(filter, filter->fx_m6, "Map4_2", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	m7 = fsrcnnx16_run_pass(filter, filter->fx_m7, "Map4_3", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	m8 = fsrcnnx16_run_pass(filter, filter->fx_m8, "Map4_4", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m5 || !m6 || !m7 || !m8)
+		goto done;
 
 	/* Passes 21-24: Residual Skip Connections (+ Feature1..4) */
 	gs_texture_t *r1 = fsrcnnx16_run_pass(filter, filter->fx_m1, "Res1", iw, ih, m5, m6, m7, m8, f1, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *r2 = fsrcnnx16_run_pass(filter, filter->fx_m2, "Res2", iw, ih, m5, m6, m7, m8, f2, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *r3 = fsrcnnx16_run_pass(filter, filter->fx_m3, "Res3", iw, ih, m5, m6, m7, m8, f3, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *r4 = fsrcnnx16_run_pass(filter, filter->fx_m4, "Res4", iw, ih, m5, m6, m7, m8, f4, &src_sz, &inv_src, &inv_dst);
+	if (!r1 || !r2 || !r3 || !r4)
+		goto done;
 
 	/* Pass 25: Sub-Pixel Convolution (4 packed 2x2 sub-pixels) */
 	gs_texture_t *sc = fsrcnnx16_run_pass(filter, filter->fx_m5, "SubConv1", iw, ih, r1, r2, r3, r4, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!sc)
+		goto done;
 
 	/* Pass 26: 2x Sub-Pixel Shuffle Aggregation + BT.709 Chroma Reconstruction */
 	gs_texture_t *out2x = fsrcnnx16_run_pass(filter, filter->fx_out2x, "Aggregate2x", w2, h2,
 						 sc, luma, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
 
-	bool ok = (out2x != NULL);
-	filter->fx_used_final = false;
+	ok = (out2x != NULL);
 
 	/* Pass 27 (optional): Arbitrary non-2x scale resample (Universal Enhance handles sharpening) */
 	if (ok && (filter->out_width != w2 || filter->out_height != h2)) {
@@ -1495,6 +1719,7 @@ static bool run_fsrcnnx16_pipeline(struct nv_superresolution_data *filter)
 		filter->fx_used_final = ok;
 	}
 
+done:
 	gs_enable_blending(true);
 	gs_blend_state_pop();
 	gs_enable_framebuffer_srgb(prev_srgb);
@@ -1517,13 +1742,13 @@ static gs_texture_t *artcnn_run_pass(struct nv_superresolution_data *filter,
 
 	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
 	gs_effect_set_texture(filter->art_tex0_param, t0);
-	if (t1)
+	if (filter->art_tex1_param)
 		gs_effect_set_texture(filter->art_tex1_param, t1);
-	if (t2)
+	if (filter->art_tex2_param)
 		gs_effect_set_texture(filter->art_tex2_param, t2);
-	if (t3)
+	if (filter->art_tex3_param)
 		gs_effect_set_texture(filter->art_tex3_param, t3);
-	if (t4)
+	if (filter->art_tex4_param)
 		gs_effect_set_texture(filter->art_tex4_param, t4);
 	gs_effect_set_vec2(filter->art_src_size_param, src_sz);
 	gs_effect_set_vec2(filter->art_inv_src_param, inv_src);
@@ -1574,51 +1799,80 @@ static bool run_artcnn_c4f16_pipeline(struct nv_superresolution_data *filter)
 	gs_blend_state_push();
 	gs_enable_blending(false);
 
+	bool ok = false;
+	filter->fx_used_final = false;
+
+	if (filter->out_width <= iw && filter->out_height <= ih) {
+		gs_texture_t *fin = artcnn_run_pass(filter, filter->fx_final, "Resample",
+						    filter->out_width, filter->out_height,
+						    src_gs_tex, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+		ok = (fin != NULL);
+		filter->fx_used_final = ok;
+		goto done;
+	}
+	if (w2 > 5120u || h2 > 2880u)
+		goto done;
+
 	/* Pass 0: RGB -> BT.709 YCbCr+A */
 	gs_texture_t *luma = artcnn_run_pass(filter, filter->fx_luma, "ExtractYCbCr", iw, ih,
 					     src_gs_tex, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!luma)
+		goto done;
 	/* Passes 1-4: Conv0 (3x3 Feature Extraction, 16ch, saved for long skip) */
 	gs_texture_t *f1 = artcnn_run_pass(filter, filter->fx_feat1, "Conv0_1", iw, ih, luma, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *f2 = artcnn_run_pass(filter, filter->fx_feat2, "Conv0_2", iw, ih, luma, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *f3 = artcnn_run_pass(filter, filter->fx_feat3, "Conv0_3", iw, ih, luma, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *f4 = artcnn_run_pass(filter, filter->fx_feat4, "Conv0_4", iw, ih, luma, NULL, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!f1 || !f2 || !f3 || !f4)
+		goto done;
 
 	/* Passes 5-20: Conv1..Conv4 (3x3 Conv + ReLU, 16ch ping-pong) */
 	gs_texture_t *m1 = artcnn_run_pass(filter, filter->fx_m1, "Conv1_1", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m2 = artcnn_run_pass(filter, filter->fx_m2, "Conv1_2", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m3 = artcnn_run_pass(filter, filter->fx_m3, "Conv1_3", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m4 = artcnn_run_pass(filter, filter->fx_m4, "Conv1_4", iw, ih, f1, f2, f3, f4, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m1 || !m2 || !m3 || !m4)
+		goto done;
 
 	gs_texture_t *m5 = artcnn_run_pass(filter, filter->fx_m5, "Conv2_1", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m6 = artcnn_run_pass(filter, filter->fx_m6, "Conv2_2", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m7 = artcnn_run_pass(filter, filter->fx_m7, "Conv2_3", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	gs_texture_t *m8 = artcnn_run_pass(filter, filter->fx_m8, "Conv2_4", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m5 || !m6 || !m7 || !m8)
+		goto done;
 
 	m1 = artcnn_run_pass(filter, filter->fx_m1, "Conv3_1", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
 	m2 = artcnn_run_pass(filter, filter->fx_m2, "Conv3_2", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
 	m3 = artcnn_run_pass(filter, filter->fx_m3, "Conv3_3", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
 	m4 = artcnn_run_pass(filter, filter->fx_m4, "Conv3_4", iw, ih, m5, m6, m7, m8, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m1 || !m2 || !m3 || !m4)
+		goto done;
 
 	m5 = artcnn_run_pass(filter, filter->fx_m5, "Conv4_1", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	m6 = artcnn_run_pass(filter, filter->fx_m6, "Conv4_2", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	m7 = artcnn_run_pass(filter, filter->fx_m7, "Conv4_3", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
 	m8 = artcnn_run_pass(filter, filter->fx_m8, "Conv4_4", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!m5 || !m6 || !m7 || !m8)
+		goto done;
 
 	/* Passes 21-24: Conv5 + fused long skip (+ Conv0 via tex4) */
 	m1 = artcnn_run_pass(filter, filter->fx_m1, "Conv5_1", iw, ih, m5, m6, m7, m8, f1, &src_sz, &inv_src, &inv_dst);
 	m2 = artcnn_run_pass(filter, filter->fx_m2, "Conv5_2", iw, ih, m5, m6, m7, m8, f2, &src_sz, &inv_src, &inv_dst);
 	m3 = artcnn_run_pass(filter, filter->fx_m3, "Conv5_3", iw, ih, m5, m6, m7, m8, f3, &src_sz, &inv_src, &inv_dst);
 	m4 = artcnn_run_pass(filter, filter->fx_m4, "Conv5_4", iw, ih, m5, m6, m7, m8, f4, &src_sz, &inv_src, &inv_dst);
+	if (!m1 || !m2 || !m3 || !m4)
+		goto done;
 
 	/* Pass 25: Sub-Pixel Convolution (4 packed 2x2 row-major sub-pixels) */
 	gs_texture_t *sc = artcnn_run_pass(filter, filter->fx_m5, "SubConv", iw, ih, m1, m2, m3, m4, NULL, &src_sz, &inv_src, &inv_dst);
+	if (!sc)
+		goto done;
 
 	/* Pass 26: Depth-To-Space 2x + BT.709 Chroma Reconstruction */
 	gs_texture_t *out2x = artcnn_run_pass(filter, filter->fx_out2x, "Aggregate2x", w2, h2,
 					      sc, luma, NULL, NULL, NULL, &src_sz, &inv_src, &inv_dst);
 
-	bool ok = (out2x != NULL);
-	filter->fx_used_final = false;
+	ok = (out2x != NULL);
 
 	if (ok && (filter->out_width != w2 || filter->out_height != h2)) {
 		gs_texture_t *fin = artcnn_run_pass(filter, filter->fx_final, "Resample",
@@ -1628,6 +1882,7 @@ static bool run_artcnn_c4f16_pipeline(struct nv_superresolution_data *filter)
 		filter->fx_used_final = ok;
 	}
 
+done:
 	gs_enable_blending(true);
 	gs_blend_state_pop();
 	gs_enable_framebuffer_srgb(prev_srgb);
@@ -1653,20 +1908,21 @@ static const char *select_draw_technique(struct nv_superresolution_data *filter,
 
 	if (filter->out_tex_kind == OUT_TEX_HDR_LINEAR) {
 		enum gs_color_space src_space = filter->space;
+		const float sdr_white = get_safe_sdr_white_level();
 		if (src_space == GS_CS_709_EXTENDED) {
 			if (current_space == GS_CS_SRGB || current_space == GS_CS_SRGB_16F) {
 				return "DrawLinearTonemap";
 			} else if (current_space == GS_CS_709_SCRGB) {
-				*multiplier = obs_get_video_sdr_white_level() / 80.0f;
+				*multiplier = sdr_white / 80.0f;
 				return "DrawLinearMultiply";
 			}
 			return "DrawLinear";
 		} else if (src_space == GS_CS_709_SCRGB) {
 			if (current_space == GS_CS_SRGB || current_space == GS_CS_SRGB_16F) {
-				*multiplier = 80.0f / obs_get_video_sdr_white_level();
+				*multiplier = 80.0f / sdr_white;
 				return "DrawLinearMultiplyTonemap";
 			} else if (current_space == GS_CS_709_EXTENDED) {
-				*multiplier = 80.0f / obs_get_video_sdr_white_level();
+				*multiplier = 80.0f / sdr_white;
 				return "DrawLinearMultiply";
 			}
 			return "DrawLinear";
@@ -1675,7 +1931,7 @@ static const char *select_draw_technique(struct nv_superresolution_data *filter,
 	}
 
 	if (current_space == GS_CS_709_SCRGB) {
-		*multiplier = obs_get_video_sdr_white_level() / 80.0f;
+		*multiplier = get_safe_sdr_white_level() / 80.0f;
 		return "DrawMultiply";
 	}
 	return "Draw";
@@ -1888,10 +2144,130 @@ static void run_orig_bounds_pass(struct nv_superresolution_data *filter)
 	gs_enable_framebuffer_srgb(prev_srgb);
 }
 
+/* Frees optional lazy render targets when their features are disabled to reclaim VRAM immediately */
+static void reclaim_unused_optional_rts(struct nv_superresolution_data *filter)
+{
+	bool need_clear = false;
+	if (filter->camera_denoise <= 0.001f && filter->denoise_render) {
+		need_clear = true;
+	}
+	if ((!needs_universal_enhance(filter) || can_use_fused_enhance(filter)) && filter->enhance_render) {
+		need_clear = true;
+	}
+	if (filter->backproj_strength <= 0.001f && (filter->bp_down_render || filter->bp_stats_render)) {
+		need_clear = true;
+	}
+	if (!(filter->detail_control || filter->diag_mode == S_DIAG_OVERSHOOT) && filter->orig_bounds_render) {
+		need_clear = true;
+	}
+	if (!need_clear)
+		return;
+
+	clear_effect_texture_params(filter);
+
+	if (filter->camera_denoise <= 0.001f && filter->denoise_render) {
+		gs_texrender_destroy(filter->denoise_render);
+		filter->denoise_render = NULL;
+	}
+	if ((!needs_universal_enhance(filter) || can_use_fused_enhance(filter)) && filter->enhance_render) {
+		gs_texrender_destroy(filter->enhance_render);
+		filter->enhance_render = NULL;
+		filter->enhance_valid = false;
+	}
+	if (filter->backproj_strength <= 0.001f) {
+		if (filter->bp_down_render) {
+			gs_texrender_destroy(filter->bp_down_render);
+			filter->bp_down_render = NULL;
+		}
+		if (filter->bp_stats_render) {
+			gs_texrender_destroy(filter->bp_stats_render);
+			filter->bp_stats_render = NULL;
+		}
+		filter->bp_valid = false;
+	}
+	if (!(filter->detail_control || filter->diag_mode == S_DIAG_OVERSHOOT) && filter->orig_bounds_render) {
+		gs_texrender_destroy(filter->orig_bounds_render);
+		filter->orig_bounds_render = NULL;
+		filter->orig_bounds_valid = false;
+	}
+}
+
+static void release_gpu_resources_for_passthrough(struct nv_superresolution_data *filter)
+{
+	if (!filter->are_images_allocated && !filter->render && !filter->render_unorm &&
+	    !filter->scaled_texture && !filter->ar_texture && !filter->fx_luma &&
+	    !filter->denoise_render && !filter->enhance_render && !filter->bp_down_render &&
+	    !filter->orig_bounds_render
+#ifdef _WIN32
+	    && !filter->d3d11_vsr && !filter->ar_handle && !filter->sr_handle &&
+	    !filter->gpu_staging_img && !filter->stream
+#endif
+#ifdef __APPLE__
+	    && !filter->metalfx
+#endif
+	)
+		return;
+
+	clear_effect_texture_params(filter);
+
+#ifdef _WIN32
+	destroy_d3d11_nvcv_wrapper(&filter->src_img);
+	destroy_d3d11_nvcv_wrapper(&filter->ar_out_img);
+	destroy_d3d11_nvcv_wrapper(&filter->dst_img);
+	if (filter->d3d11_vsr) {
+		d3d11_vsr_destroy(filter->d3d11_vsr);
+		filter->d3d11_vsr = NULL;
+		rtx_atomic_set(&filter->vsr_live_active, false);
+	}
+	if (g_nvvfx_loaded) {
+		destroy_nvfx_bundle(&filter->ar_handle, &filter->gpu_ar_src_img, &filter->gpu_ar_dst_img);
+		destroy_nvfx_bundle(&filter->sr_handle, &filter->gpu_sr_src_img, &filter->gpu_sr_dst_img);
+		destroy_gpu_nvcv_image(&filter->gpu_dst_tmp_img);
+		destroy_gpu_nvcv_image(&filter->gpu_staging_img);
+		if (filter->stream) {
+			NvVFX_CudaStreamDestroy(filter->stream);
+			filter->stream = NULL;
+		}
+	}
+	filter->destroy_ar = false;
+	filter->destroy_sr = false;
+#endif
+#ifdef __APPLE__
+	if (filter->metalfx) {
+		metalfx_destroy(filter->metalfx);
+		filter->metalfx = NULL;
+	}
+#endif
+	if (filter->ar_texture) { gs_texture_destroy(filter->ar_texture); filter->ar_texture = NULL; }
+	if (filter->scaled_texture) { gs_texture_destroy(filter->scaled_texture); filter->scaled_texture = NULL; }
+	if (filter->denoise_render) { gs_texrender_destroy(filter->denoise_render); filter->denoise_render = NULL; }
+	if (filter->enhance_render) { gs_texrender_destroy(filter->enhance_render); filter->enhance_render = NULL; }
+	if (filter->nis_upscale_render) { gs_texrender_destroy(filter->nis_upscale_render); filter->nis_upscale_render = NULL; }
+	if (filter->nis_sharpen_render) { gs_texrender_destroy(filter->nis_sharpen_render); filter->nis_sharpen_render = NULL; }
+	if (filter->bp_down_render) { gs_texrender_destroy(filter->bp_down_render); filter->bp_down_render = NULL; }
+	if (filter->bp_stats_render) { gs_texrender_destroy(filter->bp_stats_render); filter->bp_stats_render = NULL; }
+	if (filter->orig_bounds_render) { gs_texrender_destroy(filter->orig_bounds_render); filter->orig_bounds_render = NULL; }
+	destroy_fsrcnnx_texrenders(filter);
+	if (filter->render) { gs_texrender_destroy(filter->render); filter->render = NULL; }
+	if (filter->render_unorm) { gs_texrender_destroy(filter->render_unorm); filter->render_unorm = NULL; }
+
+	filter->are_images_allocated = false;
+	filter->done_initial_render = false;
+	filter->has_valid_output = false;
+	filter->enhance_valid = false;
+	filter->bp_valid = false;
+	filter->orig_bounds_valid = false;
+	filter->processed_frame = false;
+}
+
 static bool draw_superresolution(struct nv_superresolution_data *filter)
 {
 	gs_texture_t *final_tex = get_active_upscaled_texture(filter);
 	if (!final_tex || !filter->render || !filter->effect)
+		return false;
+
+	gs_texture_t *orig_tex = gs_texrender_get_texture(filter->render);
+	if (!orig_tex)
 		return false;
 
 	const enum gs_color_space current_space = gs_get_color_space();
@@ -1908,7 +2284,6 @@ static bool draw_superresolution(struct nv_superresolution_data *filter)
 	const bool prev_linear_srgb = gs_set_linear_srgb(!direct_srgb_out);
 	gs_enable_framebuffer_srgb(!direct_srgb_out);
 
-	gs_texture_t *orig_tex = gs_texrender_get_texture(filter->render);
 	gs_effect_set_texture(filter->upscaled_param, final_tex);
 	if (!direct_srgb_out && filter->space == GS_CS_SRGB) {
 		gs_effect_set_texture_srgb(filter->alpha_source_param, orig_tex);
@@ -1926,7 +2301,7 @@ static bool draw_superresolution(struct nv_superresolution_data *filter)
 	if (filter->inv_dst_size_param)
 		gs_effect_set_vec2(filter->inv_dst_size_param, &inv_d);
 	gs_effect_set_float(filter->multiplier_param, multiplier);
-	gs_effect_set_float(filter->sdr_white_param, obs_get_video_sdr_white_level());
+	gs_effect_set_float(filter->sdr_white_param, get_safe_sdr_white_level());
 	gs_effect_set_float(filter->preserve_alpha_param, filter->preserve_alpha ? 1.0f : 0.0f);
 	gs_effect_set_float(filter->detail_blend_param, filter->detail_blend);
 	gs_effect_set_float(filter->detail_control_param, filter->detail_control ? 1.0f : 0.0f);
@@ -1935,8 +2310,9 @@ static bool draw_superresolution(struct nv_superresolution_data *filter)
 	gs_texture_t *bp_tex = (filter->bp_valid && filter->bp_stats_render)
 				       ? gs_texrender_get_texture(filter->bp_stats_render)
 				       : NULL;
-	if (filter->backproj_stats_param && bp_tex)
-		gs_effect_set_texture(filter->backproj_stats_param, bp_tex);
+	/* Always overwrite backproj_stats_param & orig_bounds_param so libobs never holds a freed gs_texture_t* */
+	if (filter->backproj_stats_param)
+		gs_effect_set_texture(filter->backproj_stats_param, bp_tex ? bp_tex : orig_tex);
 	if (filter->backproj_strength_param)
 		gs_effect_set_float(filter->backproj_strength_param,
 				    (bp_tex && filter->out_tex_kind == OUT_TEX_UNORM_SRGB)
@@ -1946,8 +2322,8 @@ static bool draw_superresolution(struct nv_superresolution_data *filter)
 				    filter->space == GS_CS_SRGB && fabsf(multiplier - 1.0f) < 1e-4f)
 					   ? gs_texrender_get_texture(filter->orig_bounds_render)
 					   : NULL;
-	if (filter->orig_bounds_param && bounds_tex)
-		gs_effect_set_texture(filter->orig_bounds_param, bounds_tex);
+	if (filter->orig_bounds_param)
+		gs_effect_set_texture(filter->orig_bounds_param, bounds_tex ? bounds_tex : orig_tex);
 	if (filter->use_orig_bounds_param)
 		gs_effect_set_float(filter->use_orig_bounds_param, bounds_tex ? 1.0f : 0.0f);
 	const bool do_fused_enh = can_use_fused_enhance(filter) && !filter->enhance_valid;
@@ -2067,7 +2443,7 @@ static void render_source_to_render_tex(struct nv_superresolution_data *filter,
 					tech_name = "ConvertUnormTonemap";
 				} else if (source_space == GS_CS_709_SCRGB) {
 					tech_name = "ConvertUnormMultiplyTonemap";
-					multiplier = 80.0f / obs_get_video_sdr_white_level();
+					multiplier = 80.0f / get_safe_sdr_white_level();
 				}
 
 				gs_effect_set_texture_srgb(filter->image_param, src_render_tex);
@@ -2126,13 +2502,22 @@ static void render_source_to_render_tex(struct nv_superresolution_data *filter,
 
 /* ---------------- OBS Filter Callbacks ---------------- */
 
-static void nv_superres_filter_actual_destroy(void *data)
+static void nv_superres_filter_destroy(void *data)
 {
 	struct nv_superresolution_data *filter = (struct nv_superresolution_data *)data;
-	if (!filter)
+	if (!filter || filter->destroying)
 		return;
 
+	filter->destroying = true;
 	rtx_atomic_set(&filter->processing_stopped, true);
+	rtx_atomic_set(&filter->vsr_live_active, false);
+
+	/*
+	 * Destroy all GPU/D3D11/CUDA/MetalFX resources synchronously inside the OBS graphics
+	 * context so shutdown never leaks or runs after plugin unload.
+	 */
+	obs_enter_graphics();
+	clear_effect_texture_params(filter);
 
 #ifdef _WIN32
 	if (filter->d3d11_vsr) {
@@ -2156,7 +2541,6 @@ static void nv_superres_filter_actual_destroy(void *data)
 	}
 #endif
 
-	obs_enter_graphics();
 #ifdef __APPLE__
 	if (filter->metalfx) {
 		metalfx_destroy(filter->metalfx);
@@ -2233,114 +2617,355 @@ static void nv_superres_filter_actual_destroy(void *data)
 	}
 	obs_leave_graphics();
 
+	rtx_mutex_destroy(&filter->settings_mutex);
 	bfree(filter);
 }
 
-static void nv_superres_filter_destroy(void *data)
+static uint32_t clamp_custom_dim(long long v, uint32_t max_v)
 {
-	struct nv_superresolution_data *filter = (struct nv_superresolution_data *)data;
-	if (filter && !filter->destroying) {
-		filter->destroying = true;
-		rtx_atomic_set(&filter->processing_stopped, true);
-		obs_queue_task(OBS_TASK_GRAPHICS, nv_superres_filter_actual_destroy, data, false);
-	}
+	if (v < 0)
+		return 0;
+	if ((uint64_t)v > (uint64_t)max_v)
+		return max_v;
+	return (uint32_t)v;
 }
 
 static void nv_superres_filter_update(void *data, obs_data_t *settings)
 {
 	struct nv_superresolution_data *filter = (struct nv_superresolution_data *)data;
+	if (!filter || filter->destroying)
+		return;
 
-	int type = (int)obs_data_get_int(settings, S_TYPE);
-	int preset = (int)obs_data_get_int(settings, S_PRESET);
-	int scale = (int)obs_data_get_int(settings, S_SCALE);
-	uint32_t custom_w = (uint32_t)obs_data_get_int(settings, S_CUSTOM_WIDTH);
-	uint32_t custom_h = (uint32_t)obs_data_get_int(settings, S_CUSTOM_HEIGHT);
-	bool enable_truehdr = obs_data_get_bool(settings, S_ENABLE_TRUEHDR);
-	bool preserve_alpha = obs_data_get_bool(settings, S_PRESERVE_ALPHA);
+	struct nv_sr_settings s;
+	s.type = (int)obs_data_get_int(settings, S_TYPE);
+	s.preset = (int)obs_data_get_int(settings, S_PRESET);
+	s.scale = (int)obs_data_get_int(settings, S_SCALE);
+	s.custom_w = clamp_custom_dim(obs_data_get_int(settings, S_CUSTOM_WIDTH), FLEX_UPSCALE_MAX_WIDTH);
+	s.custom_h = clamp_custom_dim(obs_data_get_int(settings, S_CUSTOM_HEIGHT), FLEX_UPSCALE_MAX_HEIGHT);
+	s.enable_truehdr = obs_data_get_bool(settings, S_ENABLE_TRUEHDR);
+	s.preserve_alpha = obs_data_get_bool(settings, S_PRESERVE_ALPHA);
+
 	float camera_denoise = (float)obs_data_get_double(settings, S_CAMERA_DENOISE) / 100.0f;
 	float clarity = (float)obs_data_get_double(settings, S_CLARITY) / 100.0f;
-	bool detail_control = obs_data_get_bool(settings, S_DETAIL_CONTROL);
 	float detail_blend = (float)obs_data_get_double(settings, S_DETAIL_BLEND) / 100.0f;
 	float detail_core = (float)obs_data_get_double(settings, S_DETAIL_CORE);
 	float overshoot_limit = (float)obs_data_get_double(settings, S_OVERSHOOT_LIMIT);
 	float backproj_strength = (float)obs_data_get_double(settings, S_BACKPROJ_STRENGTH) / 100.0f;
 	float skin_protect = (float)obs_data_get_double(settings, S_SKIN_PROTECT) / 100.0f;
-	bool chroma_bicubic = obs_data_get_bool(settings, S_CHROMA_BICUBIC);
 	float compare_split = (float)obs_data_get_double(settings, S_COMPARE_SPLIT) / 100.0f;
 	int diag_mode = (int)obs_data_get_int(settings, S_DIAG_MODE);
-	bool apply_ar = g_nvvfx_supports_ar && obs_data_get_bool(settings, S_ENABLE_AR);
-	int ar_mode = (int)obs_data_get_int(settings, S_MODE_AR);
-	int sr_mode = (int)obs_data_get_int(settings, S_MODE_SR);
-	float strength = (float)obs_data_get_double(settings, S_STRENGTH);
 
-	if (rtx_atomic_get(&filter->processing_stopped)) {
+	s.camera_denoise = (camera_denoise < 0.0f) ? 0.0f : (camera_denoise > 1.0f ? 1.0f : camera_denoise);
+	s.clarity = (clarity < 0.0f) ? 0.0f : (clarity > 1.0f ? 1.0f : clarity);
+	s.detail_control = obs_data_get_bool(settings, S_DETAIL_CONTROL);
+	s.detail_blend = (detail_blend < 0.0f) ? 0.0f : (detail_blend > 2.0f ? 2.0f : detail_blend);
+	s.detail_core = (detail_core < 0.0f) ? 0.0f : (detail_core > 0.1f ? 0.1f : detail_core);
+	s.overshoot_limit = (overshoot_limit < 0.0f) ? 0.0f : (overshoot_limit > 0.25f ? 0.25f : overshoot_limit);
+	s.backproj_strength = (backproj_strength < 0.0f) ? 0.0f : (backproj_strength > 1.0f ? 1.0f : backproj_strength);
+	s.skin_protect = (skin_protect < 0.0f) ? 0.0f : (skin_protect > 1.0f ? 1.0f : skin_protect);
+	s.chroma_bicubic = obs_data_get_bool(settings, S_CHROMA_BICUBIC);
+	s.compare_split = (compare_split < 0.0f) ? 0.0f : (compare_split > 1.0f ? 1.0f : compare_split);
+	s.diag_mode = (diag_mode < 0 || diag_mode > S_DIAG_SKIN_MASK) ? S_DIAG_OFF : diag_mode;
+	s.apply_ar = g_nvvfx_supports_ar && obs_data_get_bool(settings, S_ENABLE_AR);
+	s.ar_mode = (int)obs_data_get_int(settings, S_MODE_AR);
+	s.sr_mode = (int)obs_data_get_int(settings, S_MODE_SR);
+	float strength = (float)obs_data_get_double(settings, S_STRENGTH);
+	s.strength = (strength < 0.0f) ? 0.0f : (strength > 1.0f ? 1.0f : strength);
+
+	rtx_mutex_lock(&filter->settings_mutex);
+	filter->pending = s;
+	filter->settings_dirty = true;
+	rtx_mutex_unlock(&filter->settings_mutex);
+}
+
+/* Applies pending UI settings atomically on the OBS graphics thread (eliminates UI<->Graphics races) */
+static void sync_pending_settings(struct nv_superresolution_data *filter)
+{
+	struct nv_sr_settings s;
+	bool dirty = false;
+
+	rtx_mutex_lock(&filter->settings_mutex);
+	if (filter->settings_dirty) {
+		s = filter->pending;
+		filter->settings_dirty = false;
+		dirty = true;
+	}
+	rtx_mutex_unlock(&filter->settings_mutex);
+
+	if (!dirty)
+		return;
+
+	if (!filter->destroying && rtx_atomic_get(&filter->processing_stopped)) {
 		rtx_atomic_set(&filter->processing_stopped, false);
 		filter->are_images_allocated = false;
 	}
 
-	filter->preset = preset;
+	filter->preset = s.preset;
 
-	if (filter->type != type) {
-		filter->type = type;
+	if (filter->type != s.type) {
+		filter->type = s.type;
 		filter->destroy_sr = true;
 		filter->reload_sr_fx = true;
 		filter->are_images_allocated = false;
 		filter->reconfigure_hw_scaler = true;
+		filter->processed_frame = false;
 	}
 
-	if (filter->scale != scale || filter->custom_w != custom_w || filter->custom_h != custom_h) {
-		filter->scale = scale;
-		filter->custom_w = custom_w;
-		filter->custom_h = custom_h;
+	if (filter->scale != s.scale || filter->custom_w != s.custom_w || filter->custom_h != s.custom_h) {
+		filter->scale = s.scale;
+		filter->custom_w = s.custom_w;
+		filter->custom_h = s.custom_h;
 		filter->are_images_allocated = false;
 		filter->reconfigure_hw_scaler = true;
+		filter->processed_frame = false;
 	}
 
-	if (filter->enable_truehdr != enable_truehdr) {
-		filter->enable_truehdr = enable_truehdr;
+	if (filter->enable_truehdr != s.enable_truehdr) {
+		filter->enable_truehdr = s.enable_truehdr;
 		filter->are_images_allocated = false;
 		filter->reconfigure_hw_scaler = true;
+		filter->processed_frame = false;
 	}
 
-	filter->preserve_alpha = preserve_alpha;
-	filter->camera_denoise = (camera_denoise < 0.0f) ? 0.0f : (camera_denoise > 1.0f ? 1.0f : camera_denoise);
-	filter->clarity = (clarity < 0.0f) ? 0.0f : (clarity > 1.0f ? 1.0f : clarity);
-	filter->detail_control = detail_control;
-	filter->detail_blend = (detail_blend < 0.0f) ? 0.0f : (detail_blend > 2.0f ? 2.0f : detail_blend);
-	filter->detail_core = (detail_core < 0.0f) ? 0.0f : (detail_core > 0.1f ? 0.1f : detail_core);
-	filter->overshoot_limit = (overshoot_limit < 0.0f) ? 0.0f : (overshoot_limit > 0.25f ? 0.25f : overshoot_limit);
-	filter->backproj_strength = (backproj_strength < 0.0f) ? 0.0f : (backproj_strength > 1.0f ? 1.0f : backproj_strength);
-	filter->skin_protect = (skin_protect < 0.0f) ? 0.0f : (skin_protect > 1.0f ? 1.0f : skin_protect);
-	filter->chroma_bicubic = chroma_bicubic;
-	filter->compare_split = (compare_split < 0.0f) ? 0.0f : (compare_split > 1.0f ? 1.0f : compare_split);
-	filter->diag_mode = (diag_mode < 0 || diag_mode > S_DIAG_SKIN_MASK) ? S_DIAG_OFF : diag_mode;
+	bool pre_changed = (fabsf(filter->camera_denoise - s.camera_denoise) > 1e-4f) ||
+			   (filter->chroma_bicubic != s.chroma_bicubic);
+
+	filter->preserve_alpha = s.preserve_alpha;
+	filter->camera_denoise = s.camera_denoise;
+	filter->clarity = s.clarity;
+	filter->detail_control = s.detail_control;
+	filter->detail_blend = s.detail_blend;
+	filter->detail_core = s.detail_core;
+	filter->overshoot_limit = s.overshoot_limit;
+	filter->backproj_strength = s.backproj_strength;
+	filter->skin_protect = s.skin_protect;
+	filter->chroma_bicubic = s.chroma_bicubic;
+	filter->compare_split = s.compare_split;
+	filter->diag_mode = s.diag_mode;
 	filter->enhance_valid = false;
 	filter->bp_valid = false;
-	filter->got_new_frame = true;
-
-	if (filter->sr_mode != sr_mode) {
-		filter->sr_mode = sr_mode;
-		filter->reload_sr_fx = true;
+	filter->post_params_dirty = true;
+	if (pre_changed) {
+		rtx_atomic_set(&filter->got_new_frame, true);
+		filter->processed_frame = false;
 	}
 
-	if (filter->apply_ar != apply_ar) {
-		filter->apply_ar = apply_ar;
-		if (!apply_ar)
+	if (filter->sr_mode != s.sr_mode) {
+		filter->sr_mode = s.sr_mode;
+		filter->reload_sr_fx = true;
+		rtx_atomic_set(&filter->got_new_frame, true);
+		filter->processed_frame = false;
+	}
+
+	if (filter->apply_ar != s.apply_ar) {
+		filter->apply_ar = s.apply_ar;
+		if (!s.apply_ar)
 			filter->destroy_ar = true;
 		filter->reload_ar_fx = true;
 		filter->are_images_allocated = false;
 		filter->reconfigure_hw_scaler = true;
+		filter->processed_frame = false;
 	}
 
-	if (filter->apply_ar && filter->ar_mode != ar_mode) {
-		filter->ar_mode = ar_mode;
+	if (filter->apply_ar && filter->ar_mode != s.ar_mode) {
+		filter->ar_mode = s.ar_mode;
 		filter->reload_ar_fx = true;
+		rtx_atomic_set(&filter->got_new_frame, true);
+		filter->processed_frame = false;
 	}
 
-	if (fabsf(strength - filter->strength) > 1e-4f) {
-		filter->strength = strength;
-		if (type == S_TYPE_UP)
+	if (fabsf(s.strength - filter->strength) > 1e-4f) {
+		filter->strength = s.strength;
+		if (filter->type == S_TYPE_UP) {
 			filter->reload_sr_fx = true;
+			rtx_atomic_set(&filter->got_new_frame, true);
+			filter->processed_frame = false;
+		} else if (filter->type == S_TYPE_NIS_SHADER && filter->out_tex_kind == OUT_TEX_HDR_LINEAR) {
+			rtx_atomic_set(&filter->got_new_frame, true);
+			filter->processed_frame = false;
+		}
+	}
+}
+
+/* Lazy-loads only the active backend's .effect on the graphics thread to avoid 99-shader compile spikes on add */
+static void ensure_backend_effect_loaded(struct nv_superresolution_data *filter)
+{
+	if (filter->type == S_TYPE_NIS_SHADER && !filter->nis_effect && !filter->tried_nis_effect) {
+		filter->tried_nis_effect = true;
+		char *p = obs_module_file("nis_upscale.effect");
+		char *err = NULL;
+		if (p) {
+			filter->nis_effect = gs_effect_create_from_file(p, &err);
+			bfree(p);
+		}
+		if (err) {
+			warn("nis_upscale.effect: %s", err);
+			bfree(err);
+		}
+		if (filter->nis_effect) {
+			filter->nis_image_param = gs_effect_get_param_by_name(filter->nis_effect, "image");
+			filter->nis_inv_src_param = gs_effect_get_param_by_name(filter->nis_effect, "inv_src_size");
+			filter->nis_inv_dst_param = gs_effect_get_param_by_name(filter->nis_effect, "inv_dst_size");
+			filter->nis_sharpness_param = gs_effect_get_param_by_name(filter->nis_effect, "sharpness");
+		}
+	} else if (filter->type == S_TYPE_FSRCNNX && !filter->fsrcnnx_effect && !filter->tried_fx_effect) {
+		filter->tried_fx_effect = true;
+		char *p = obs_module_file("fsrcnnx_upscale.effect");
+		char *err = NULL;
+		if (p) {
+			filter->fsrcnnx_effect = gs_effect_create_from_file(p, &err);
+			bfree(p);
+		}
+		if (err) {
+			warn("fsrcnnx_upscale.effect: %s", err);
+			bfree(err);
+		}
+		if (filter->fsrcnnx_effect) {
+			filter->fx_tex0_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "tex0");
+			filter->fx_tex1_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "tex1");
+			filter->fx_tex2_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "tex2");
+			filter->fx_src_size_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "src_size");
+			filter->fx_inv_src_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "inv_src_size");
+			filter->fx_inv_dst_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "inv_dst_size");
+			filter->fx_sharpness_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "sharpness");
+			filter->fx_chroma_bicubic_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "chroma_bicubic");
+		}
+	} else if (filter->type == S_TYPE_FSRCNNX16 && !filter->fsrcnnx16_effect && !filter->tried_fx16_effect) {
+		filter->tried_fx16_effect = true;
+		char *p = obs_module_file("fsrcnnx16_upscale.effect");
+		char *err = NULL;
+		if (p) {
+			filter->fsrcnnx16_effect = gs_effect_create_from_file(p, &err);
+			bfree(p);
+		}
+		if (err) {
+			warn("fsrcnnx16_upscale.effect: %s", err);
+			bfree(err);
+		}
+		if (filter->fsrcnnx16_effect) {
+			filter->fx16_tex0_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex0");
+			filter->fx16_tex1_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex1");
+			filter->fx16_tex2_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex2");
+			filter->fx16_tex3_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex3");
+			filter->fx16_tex4_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex4");
+			filter->fx16_src_size_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "src_size");
+			filter->fx16_inv_src_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "inv_src_size");
+			filter->fx16_inv_dst_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "inv_dst_size");
+			filter->fx16_sharpness_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "sharpness");
+			filter->fx16_chroma_bicubic_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "chroma_bicubic");
+		}
+	} else if (filter->type == S_TYPE_ARTCNN_C4F16 && !filter->artcnn_effect && !filter->tried_art_effect) {
+		filter->tried_art_effect = true;
+		char *p = obs_module_file("artcnn_c4f16_upscale.effect");
+		char *err = NULL;
+		if (p) {
+			filter->artcnn_effect = gs_effect_create_from_file(p, &err);
+			bfree(p);
+		}
+		if (err) {
+			warn("artcnn_c4f16_upscale.effect: %s", err);
+			bfree(err);
+		}
+		if (filter->artcnn_effect) {
+			filter->art_tex0_param = gs_effect_get_param_by_name(filter->artcnn_effect, "tex0");
+			filter->art_tex1_param = gs_effect_get_param_by_name(filter->artcnn_effect, "tex1");
+			filter->art_tex2_param = gs_effect_get_param_by_name(filter->artcnn_effect, "tex2");
+			filter->art_tex3_param = gs_effect_get_param_by_name(filter->artcnn_effect, "tex3");
+			filter->art_tex4_param = gs_effect_get_param_by_name(filter->artcnn_effect, "tex4");
+			filter->art_src_size_param = gs_effect_get_param_by_name(filter->artcnn_effect, "src_size");
+			filter->art_inv_src_param = gs_effect_get_param_by_name(filter->artcnn_effect, "inv_src_size");
+			filter->art_inv_dst_param = gs_effect_get_param_by_name(filter->artcnn_effect, "inv_dst_size");
+			filter->art_chroma_bicubic_param = gs_effect_get_param_by_name(filter->artcnn_effect, "chroma_bicubic");
+		}
+	}
+}
+
+static bool is_backend_effect_ready(const struct nv_superresolution_data *filter)
+{
+	if (!filter->effect)
+		return false;
+	if (filter->type == S_TYPE_NIS_SHADER)
+		return !filter->tried_nis_effect || filter->nis_effect != NULL;
+	if (filter->type == S_TYPE_FSRCNNX)
+		return !filter->tried_fx_effect || filter->fsrcnnx_effect != NULL;
+	if (filter->type == S_TYPE_FSRCNNX16)
+		return !filter->tried_fx16_effect || filter->fsrcnnx16_effect != NULL;
+	if (filter->type == S_TYPE_ARTCNN_C4F16)
+		return !filter->tried_art_effect || filter->artcnn_effect != NULL;
+	return true;
+}
+
+static void refresh_target_dimensions(struct nv_superresolution_data *filter, obs_source_t *target)
+{
+	if (!target) {
+		filter->target_width = 0;
+		filter->target_height = 0;
+		filter->is_target_valid = false;
+		return;
+	}
+
+	const uint32_t cx = obs_source_get_base_width(target);
+	const uint32_t cy = obs_source_get_base_height(target);
+	filter->target_width = cx;
+	filter->target_height = cy;
+
+	filter->is_target_valid = (cx > 0 && cy > 0) && is_backend_effect_ready(filter);
+	filter->invalid_ar_size = false;
+	filter->invalid_sr_size = false;
+
+	if (!filter->is_target_valid) {
+		rtx_atomic_set(&filter->ui_invalid_ar, false);
+		rtx_atomic_set(&filter->ui_invalid_sr, false);
+		return;
+	}
+
+	uint32_t cx_out = cx;
+	uint32_t cy_out = cy;
+
+	if (filter->apply_ar) {
+		bool ar_ok = rtx_validate_maxine_size(S_SCALE_NONE, cx, cy, cx, cy);
+		filter->invalid_ar_size = !ar_ok;
+		if (!ar_ok)
+			filter->is_target_valid = false;
+	}
+
+	if (filter->is_target_valid && filter->type != S_TYPE_NONE) {
+		rtx_compute_output_size(filter->type, filter->scale, cx, cy,
+					filter->custom_w, filter->custom_h, &cx_out, &cy_out);
+		bool sr_ok;
+		if (rtx_backend_is_cnn(filter->type)) {
+			sr_ok = rtx_validate_cnn_size(cx, cy, cx_out, cy_out);
+		} else if (rtx_backend_supports_arbitrary_scale(filter->type)) {
+			sr_ok = rtx_validate_d3d11_vsr_size(cx, cy, cx_out, cy_out);
+		} else {
+			sr_ok = rtx_validate_maxine_size(filter->scale, cx, cy, cx_out, cy_out);
+		}
+		filter->invalid_sr_size = !sr_ok;
+		if (!sr_ok)
+			filter->is_target_valid = false;
+	}
+
+	rtx_atomic_set(&filter->ui_invalid_ar, filter->invalid_ar_size);
+	rtx_atomic_set(&filter->ui_invalid_sr, filter->invalid_sr_size);
+
+	if (!filter->is_target_valid) {
+		if (filter->show_size_error) {
+			warn("Source resolution (%ux%u -> %ux%u) is outside valid bounds for selected mode.",
+			     cx, cy, cx_out, cy_out);
+			filter->show_size_error = false;
+		}
+		return;
+	}
+	filter->show_size_error = true;
+
+	if (cx != filter->width || cy != filter->height ||
+	    cx_out != filter->out_width || cy_out != filter->out_height) {
+		filter->width = cx;
+		filter->height = cy;
+		filter->out_width = cx_out;
+		filter->out_height = cy_out;
+		filter->are_images_allocated = false;
+		filter->reconfigure_hw_scaler = true;
 	}
 }
 
@@ -2363,6 +2988,7 @@ static void *nv_superres_filter_create(obs_data_t *settings, obs_source_t *conte
 		return NULL;
 
 	filter->context = context;
+	rtx_mutex_init(&filter->settings_mutex);
 	filter->type = get_recommended_default_backend();
 	filter->preset = S_PRESET_CAM_NAT;
 	filter->scale = S_SCALE_DEFAULT;
@@ -2376,7 +3002,7 @@ static void *nv_superres_filter_create(obs_data_t *settings, obs_source_t *conte
 	filter->detail_blend = 1.30f;
 	filter->detail_core = 0.005f;
 	filter->overshoot_limit = 0.035f;
-	filter->backproj_strength = 0.35f;
+	filter->backproj_strength = 0.0f;
 	filter->skin_protect = 0.65f;
 	filter->chroma_bicubic = true;
 	filter->compare_split = 0.0f;
@@ -2385,17 +3011,15 @@ static void *nv_superres_filter_create(obs_data_t *settings, obs_source_t *conte
 	filter->custom_w = 1920;
 	filter->custom_h = 1080;
 	rtx_atomic_set(&filter->processing_stopped, false);
+	rtx_atomic_set(&filter->got_new_frame, true);
+	rtx_atomic_set(&filter->reactivated, false);
+	rtx_atomic_set(&filter->vsr_live_active, false);
+	rtx_atomic_set(&filter->ui_invalid_sr, false);
+	rtx_atomic_set(&filter->ui_invalid_ar, false);
 
+	/* Load only the lightweight composite shader at filter-create time; backend CNN shaders lazy-load on use */
 	char *effect_path = obs_module_file("rtx_superresolution.effect");
-	char *nis_path = obs_module_file("nis_upscale.effect");
-	char *fx_path = obs_module_file("fsrcnnx_upscale.effect");
-	char *fx16_path = obs_module_file("fsrcnnx16_upscale.effect");
-	char *art_path = obs_module_file("artcnn_c4f16_upscale.effect");
 	char *load_err = NULL;
-	char *nis_err = NULL;
-	char *fx_err = NULL;
-	char *fx16_err = NULL;
-	char *art_err = NULL;
 
 	if (!effect_path) {
 		error("obs_module_file('rtx_superresolution.effect') returned NULL — check plugin data/Resources directory");
@@ -2404,14 +3028,6 @@ static void *nv_superres_filter_create(obs_data_t *settings, obs_source_t *conte
 	obs_enter_graphics();
 	if (effect_path)
 		filter->effect = gs_effect_create_from_file(effect_path, &load_err);
-	if (nis_path)
-		filter->nis_effect = gs_effect_create_from_file(nis_path, &nis_err);
-	if (fx_path)
-		filter->fsrcnnx_effect = gs_effect_create_from_file(fx_path, &fx_err);
-	if (fx16_path)
-		filter->fsrcnnx16_effect = gs_effect_create_from_file(fx16_path, &fx16_err);
-	if (art_path)
-		filter->artcnn_effect = gs_effect_create_from_file(art_path, &art_err);
 
 	if (filter->effect) {
 		filter->image_param = gs_effect_get_param_by_name(filter->effect, "image");
@@ -2440,98 +3056,32 @@ static void *nv_superres_filter_create(obs_data_t *settings, obs_source_t *conte
 		filter->compare_split_param = gs_effect_get_param_by_name(filter->effect, "compare_split");
 		filter->diag_mode_param = gs_effect_get_param_by_name(filter->effect, "diag_mode");
 	}
-	if (filter->nis_effect) {
-		filter->nis_image_param = gs_effect_get_param_by_name(filter->nis_effect, "image");
-		filter->nis_inv_src_param = gs_effect_get_param_by_name(filter->nis_effect, "inv_src_size");
-		filter->nis_inv_dst_param = gs_effect_get_param_by_name(filter->nis_effect, "inv_dst_size");
-		filter->nis_sharpness_param = gs_effect_get_param_by_name(filter->nis_effect, "sharpness");
-	}
-	if (filter->fsrcnnx_effect) {
-		filter->fx_tex0_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "tex0");
-		filter->fx_tex1_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "tex1");
-		filter->fx_tex2_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "tex2");
-		filter->fx_src_size_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "src_size");
-		filter->fx_inv_src_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "inv_src_size");
-		filter->fx_inv_dst_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "inv_dst_size");
-		filter->fx_sharpness_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "sharpness");
-		filter->fx_chroma_bicubic_param = gs_effect_get_param_by_name(filter->fsrcnnx_effect, "chroma_bicubic");
-	}
-	if (filter->fsrcnnx16_effect) {
-		filter->fx16_tex0_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex0");
-		filter->fx16_tex1_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex1");
-		filter->fx16_tex2_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex2");
-		filter->fx16_tex3_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex3");
-		filter->fx16_tex4_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "tex4");
-		filter->fx16_src_size_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "src_size");
-		filter->fx16_inv_src_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "inv_src_size");
-		filter->fx16_inv_dst_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "inv_dst_size");
-		filter->fx16_sharpness_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "sharpness");
-		filter->fx16_chroma_bicubic_param = gs_effect_get_param_by_name(filter->fsrcnnx16_effect, "chroma_bicubic");
-	}
-	if (filter->artcnn_effect) {
-		filter->art_tex0_param = gs_effect_get_param_by_name(filter->artcnn_effect, "tex0");
-		filter->art_tex1_param = gs_effect_get_param_by_name(filter->artcnn_effect, "tex1");
-		filter->art_tex2_param = gs_effect_get_param_by_name(filter->artcnn_effect, "tex2");
-		filter->art_tex3_param = gs_effect_get_param_by_name(filter->artcnn_effect, "tex3");
-		filter->art_tex4_param = gs_effect_get_param_by_name(filter->artcnn_effect, "tex4");
-		filter->art_src_size_param = gs_effect_get_param_by_name(filter->artcnn_effect, "src_size");
-		filter->art_inv_src_param = gs_effect_get_param_by_name(filter->artcnn_effect, "inv_src_size");
-		filter->art_inv_dst_param = gs_effect_get_param_by_name(filter->artcnn_effect, "inv_dst_size");
-		filter->art_chroma_bicubic_param = gs_effect_get_param_by_name(filter->artcnn_effect, "chroma_bicubic");
-	}
 	obs_leave_graphics();
 
 	bfree(effect_path);
-	bfree(nis_path);
-	bfree(fx_path);
-	bfree(fx16_path);
-	bfree(art_path);
-
-	if (nis_err) {
-		warn("Failed to load nis_upscale.effect: %s", nis_err);
-		bfree(nis_err);
-	}
-	if (fx_err) {
-		warn("Failed to load fsrcnnx_upscale.effect: %s", fx_err);
-		bfree(fx_err);
-	}
-	if (fx16_err) {
-		warn("Failed to load fsrcnnx16_upscale.effect: %s", fx16_err);
-		bfree(fx16_err);
-	}
-	if (art_err) {
-		warn("Failed to load artcnn_c4f16_upscale.effect: %s", art_err);
-		bfree(art_err);
-	}
 
 	if (!filter->effect) {
 		error("Failed to load rtx_superresolution.effect: %s", load_err ? load_err : "unknown");
 		if (load_err)
 			bfree(load_err);
-		if (filter->nis_effect || filter->fsrcnnx_effect || filter->fsrcnnx16_effect || filter->artcnn_effect) {
-			obs_enter_graphics();
-			if (filter->nis_effect)
-				gs_effect_destroy(filter->nis_effect);
-			if (filter->fsrcnnx_effect)
-				gs_effect_destroy(filter->fsrcnnx_effect);
-			if (filter->fsrcnnx16_effect)
-				gs_effect_destroy(filter->fsrcnnx16_effect);
-			if (filter->artcnn_effect)
-				gs_effect_destroy(filter->artcnn_effect);
-			obs_leave_graphics();
-		}
+		rtx_mutex_destroy(&filter->settings_mutex);
 		bfree(filter);
 		return NULL;
 	}
+	if (load_err) {
+		warn("rtx_superresolution.effect warning: %s", load_err);
+		bfree(load_err);
+	}
 
 	nv_superres_filter_update(filter, settings);
+	sync_pending_settings(filter);
 	return filter;
 }
 
 static struct obs_source_frame *nv_superres_filter_video(void *data, struct obs_source_frame *frame)
 {
 	struct nv_superresolution_data *filter = (struct nv_superresolution_data *)data;
-	filter->got_new_frame = true;
+	rtx_atomic_set(&filter->got_new_frame, true);
 	return frame;
 }
 
@@ -2540,66 +3090,24 @@ static void nv_superres_filter_tick(void *data, float t)
 	UNUSED_PARAMETER(t);
 	struct nv_superresolution_data *filter = (struct nv_superresolution_data *)data;
 
-	if (rtx_atomic_get(&filter->processing_stopped))
-		return;
+	sync_pending_settings(filter);
 
 	obs_source_t *target = obs_filter_get_target(filter->context);
-	if (!target)
-		return;
-
-	const uint32_t cx = obs_source_get_base_width(target);
-	const uint32_t cy = obs_source_get_base_height(target);
-	filter->target_width = cx;
-	filter->target_height = cy;
-
-	filter->is_target_valid = (cx > 0 && cy > 0);
-	filter->invalid_ar_size = false;
-	filter->invalid_sr_size = false;
-
-	if (!filter->is_target_valid)
-		return;
-
-	uint32_t cx_out = cx;
-	uint32_t cy_out = cy;
-
-	if (filter->apply_ar) {
-		bool ar_ok = rtx_validate_maxine_size(S_SCALE_NONE, cx, cy, cx, cy);
-		filter->invalid_ar_size = !ar_ok;
-		if (!ar_ok)
-			filter->is_target_valid = false;
-	}
-
-	if (filter->is_target_valid && filter->type != S_TYPE_NONE) {
-		rtx_compute_output_size(filter->type, filter->scale, cx, cy,
-					filter->custom_w, filter->custom_h, &cx_out, &cy_out);
-		bool sr_ok = rtx_backend_supports_arbitrary_scale(filter->type)
-				     ? rtx_validate_d3d11_vsr_size(cx, cy, cx_out, cy_out)
-				     : rtx_validate_maxine_size(filter->scale, cx, cy, cx_out, cy_out);
-		filter->invalid_sr_size = !sr_ok;
-		if (!sr_ok)
-			filter->is_target_valid = false;
-	}
-
-	if (!filter->is_target_valid) {
-		if (filter->show_size_error) {
-			warn("Source resolution (%ux%u -> %ux%u) is outside valid bounds for selected mode.",
-			     cx, cy, cx_out, cy_out);
-			filter->show_size_error = false;
-		}
+	if (!target) {
+		filter->target_width = 0;
+		filter->target_height = 0;
+		filter->is_target_valid = false;
 		return;
 	}
-	filter->show_size_error = true;
 
-	if (cx != filter->width || cy != filter->height ||
-	    cx_out != filter->out_width || cy_out != filter->out_height) {
-		filter->width = cx;
-		filter->height = cy;
-		filter->out_width = cx_out;
-		filter->out_height = cy_out;
-		filter->are_images_allocated = false;
-		filter->reconfigure_hw_scaler = true;
+	/* Always keep target_width / target_height fresh even when processing_stopped == true */
+	if (rtx_atomic_get(&filter->processing_stopped)) {
+		filter->target_width = obs_source_get_base_width(target);
+		filter->target_height = obs_source_get_base_height(target);
+		return;
 	}
 
+	refresh_target_dimensions(filter, target);
 	filter->processed_frame = false;
 }
 
@@ -2607,6 +3115,11 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 {
 	UNUSED_PARAMETER(effect);
 	struct nv_superresolution_data *filter = (struct nv_superresolution_data *)data;
+
+	sync_pending_settings(filter);
+
+	if (rtx_atomic_swap(&filter->reactivated, false))
+		filter->processed_frame = false;
 
 	if (rtx_atomic_get(&filter->processing_stopped)) {
 		skip_video_filter_preserve_srgb(filter);
@@ -2616,17 +3129,31 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 	obs_source_t *const target = obs_filter_get_target(filter->context);
 	obs_source_t *const parent = obs_filter_get_parent(filter->context);
 
-	if (!filter->is_target_valid || !target || !parent) {
+	if (!target || !parent) {
 		skip_video_filter_preserve_srgb(filter);
 		return;
 	}
+
+	/* Lazy-load only the active backend shader on graphics thread */
+	ensure_backend_effect_loaded(filter);
+
+	/* Ensure dimensions & validation reflect any settings applied since last tick */
+	refresh_target_dimensions(filter, target);
 
 	if (filter->type == S_TYPE_NONE && !filter->apply_ar) {
+		release_gpu_resources_for_passthrough(filter);
 		skip_video_filter_preserve_srgb(filter);
 		return;
 	}
 
-	if (filter->processed_frame && filter->has_valid_output) {
+	if (!filter->is_target_valid) {
+		skip_video_filter_preserve_srgb(filter);
+		return;
+	}
+
+	reclaim_unused_optional_rts(filter);
+
+	if (filter->processed_frame && filter->has_valid_output && filter->are_images_allocated) {
 		if (needs_universal_enhance(filter) && !can_use_fused_enhance(filter) && !filter->enhance_valid) {
 			run_universal_enhance_pass(filter);
 			filter->bp_valid = false;
@@ -2635,7 +3162,9 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 			run_backproj_passes(filter);
 		if ((filter->detail_control || filter->diag_mode == S_DIAG_OVERSHOOT) && !filter->orig_bounds_valid)
 			run_orig_bounds_pass(filter);
-		draw_superresolution(filter);
+		filter->post_params_dirty = false;
+		if (!draw_superresolution(filter))
+			skip_video_filter_preserve_srgb(filter);
 		return;
 	}
 
@@ -2697,13 +3226,37 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 
 	const uint32_t target_flags = obs_source_get_output_flags(target);
 	const bool async = (target_flags & OBS_SOURCE_ASYNC) != 0;
+	const bool has_new = async ? rtx_atomic_swap(&filter->got_new_frame, false) : true;
+
+	/*
+	 * Fast-path for 30fps DeckLink / async cameras on a 60fps OBS canvas:
+	 * when no new video frame arrived and we already hold a valid upscaled output,
+	 * skip redundant input render / CameraDenoise / 4K post-passes and redraw directly.
+	 */
+	if (async && !has_new && filter->done_initial_render && filter->has_valid_output &&
+	    filter->are_images_allocated) {
+		if (filter->post_params_dirty) {
+			if (needs_universal_enhance(filter) && !can_use_fused_enhance(filter) && !filter->enhance_valid) {
+				run_universal_enhance_pass(filter);
+				filter->bp_valid = false;
+			}
+			if (filter->backproj_strength > 0.001f && !filter->bp_valid)
+				run_backproj_passes(filter);
+			if ((filter->detail_control || filter->diag_mode == S_DIAG_OVERSHOOT) && !filter->orig_bounds_valid)
+				run_orig_bounds_pass(filter);
+			filter->post_params_dirty = false;
+		}
+		filter->processed_frame = true;
+		if (!draw_superresolution(filter))
+			skip_video_filter_preserve_srgb(filter);
+		return;
+	}
 
 	render_source_to_render_tex(filter, target, parent);
 
 	if (filter->done_initial_render && filter->are_images_allocated) {
 		bool ok = filter->has_valid_output;
-		if (!async || filter->got_new_frame) {
-			filter->got_new_frame = false;
+		if (!async || has_new || !filter->has_valid_output) {
 			if (filter->type == S_TYPE_NIS_SHADER) {
 				ok = run_nis_shader_pipeline(filter);
 			} else if (filter->type == S_TYPE_FSRCNNX) {
@@ -2741,8 +3294,10 @@ static void nv_superres_filter_render(void *data, gs_effect_t *effect)
 			filter->orig_bounds_valid = false;
 			if (filter->detail_control || filter->diag_mode == S_DIAG_OVERSHOOT)
 				run_orig_bounds_pass(filter);
+			filter->post_params_dirty = false;
 			filter->processed_frame = true;
-			draw_superresolution(filter);
+			if (!draw_superresolution(filter))
+				skip_video_filter_preserve_srgb(filter);
 		} else {
 			skip_video_filter_preserve_srgb(filter);
 		}
@@ -2763,7 +3318,8 @@ static enum gs_color_space nv_superres_filter_get_color_space(void *data, size_t
 		return target ? obs_source_get_color_space(target, count, preferred_spaces) : GS_CS_SRGB;
 	}
 
-	if (filter->type == S_TYPE_D3D11_VSR && filter->enable_truehdr && g_d3d11_truehdr_supported) {
+	if (filter->type == S_TYPE_D3D11_VSR && filter->enable_truehdr &&
+	    rtx_atomic_get(&g_d3d11_truehdr_supported)) {
 		for (size_t i = 0; i < count; ++i) {
 			if (preferred_spaces[i] == GS_CS_709_EXTENDED ||
 			    preferred_spaces[i] == GS_CS_709_SCRGB) {
@@ -2796,7 +3352,7 @@ static uint32_t nv_superres_filter_width(void *data)
 {
 	struct nv_superresolution_data *const filter = (struct nv_superresolution_data *)data;
 	return (filter->type != S_TYPE_NONE && filter->is_target_valid &&
-		!rtx_atomic_get(&filter->processing_stopped))
+		is_backend_effect_ready(filter) && !rtx_atomic_get(&filter->processing_stopped))
 		       ? filter->out_width
 		       : filter->target_width;
 }
@@ -2805,7 +3361,7 @@ static uint32_t nv_superres_filter_height(void *data)
 {
 	struct nv_superresolution_data *const filter = (struct nv_superresolution_data *)data;
 	return (filter->type != S_TYPE_NONE && filter->is_target_valid &&
-		!rtx_atomic_get(&filter->processing_stopped))
+		is_backend_effect_ready(filter) && !rtx_atomic_get(&filter->processing_stopped))
 		       ? filter->out_height
 		       : filter->target_height;
 }
@@ -2813,11 +3369,27 @@ static uint32_t nv_superres_filter_height(void *data)
 static void nv_superres_filter_activate(void *data)
 {
 	struct nv_superresolution_data *const filter = (struct nv_superresolution_data *)data;
-	filter->processed_frame = false;
-	filter->got_new_frame = true;
+	rtx_atomic_set(&filter->reactivated, true);
+	rtx_atomic_set(&filter->got_new_frame, true);
 }
 
 /* ---------------- OBS Properties UI ---------------- */
+
+/* Weak-source guarded properties context: prevents UAF if filter is removed while UI dialog is open */
+struct nv_sr_prop_ctx {
+	obs_weak_source_t *weak_src;
+	struct nv_superresolution_data *filter;
+};
+
+static void nv_sr_prop_ctx_destroy(void *param)
+{
+	struct nv_sr_prop_ctx *pctx = (struct nv_sr_prop_ctx *)param;
+	if (!pctx)
+		return;
+	if (pctx->weak_src)
+		obs_weak_source_release(pctx->weak_src);
+	bfree(pctx);
+}
 
 static void update_validation_messages(obs_properties_t *ppts, struct nv_superresolution_data *filter,
 				       int current_type, bool current_ar)
@@ -2825,9 +3397,9 @@ static void update_validation_messages(obs_properties_t *ppts, struct nv_superre
 	if (!ppts || !filter)
 		return;
 
-	bool sr_warn = (current_type != S_TYPE_NONE) && filter->invalid_sr_size;
-	bool ar_warn = current_ar && filter->invalid_ar_size;
-	bool vsr_inactive_warn = (current_type == S_TYPE_D3D11_VSR) && !g_d3d11_vsr_ai_verified;
+	bool sr_warn = (current_type != S_TYPE_NONE) && rtx_atomic_get(&filter->ui_invalid_sr);
+	bool ar_warn = current_ar && rtx_atomic_get(&filter->ui_invalid_ar);
+	bool vsr_inactive_warn = (current_type == S_TYPE_D3D11_VSR) && !rtx_atomic_get(&g_d3d11_vsr_ai_verified);
 	bool valid = !sr_warn && !ar_warn && !vsr_inactive_warn;
 
 	obs_property_set_visible(obs_properties_get(ppts, S_VALID_TARGET), valid);
@@ -2881,7 +3453,7 @@ static bool on_ui_settings_modified(obs_properties_t *ppts, obs_property_t *p, o
 	if (p_grp3)
 		obs_property_set_visible(p_grp3, show_adv);
 	if (p_hdr)
-		obs_property_set_visible(p_hdr, type == S_TYPE_D3D11_VSR && g_d3d11_truehdr_supported);
+		obs_property_set_visible(p_hdr, type == S_TYPE_D3D11_VSR && rtx_atomic_get(&g_d3d11_truehdr_supported));
 	if (p_sr_mode)
 		obs_property_set_visible(p_sr_mode, type == S_TYPE_SR);
 	if (p_ar_mode)
@@ -2894,10 +3466,14 @@ static bool on_ui_settings_modified(obs_properties_t *ppts, obs_property_t *p, o
 		obs_property_set_visible(p_cbic, type == S_TYPE_FSRCNNX || type == S_TYPE_FSRCNNX16 ||
 							type == S_TYPE_ARTCNN_C4F16);
 
-	struct nv_superresolution_data *filter =
-		(struct nv_superresolution_data *)obs_properties_get_param(ppts);
-	if (filter)
-		update_validation_messages(ppts, filter, type, ar_on);
+	struct nv_sr_prop_ctx *pctx = (struct nv_sr_prop_ctx *)obs_properties_get_param(ppts);
+	if (pctx && pctx->weak_src) {
+		obs_source_t *src = obs_weak_source_get_source(pctx->weak_src);
+		if (src) {
+			update_validation_messages(ppts, pctx->filter, type, ar_on);
+			obs_source_release(src);
+		}
+	}
 
 	return true;
 }
@@ -2915,7 +3491,7 @@ static bool on_preset_modified(obs_properties_t *ppts, obs_property_t *p, obs_da
 		obs_data_set_double(settings, S_DETAIL_CORE, 0.005);
 		obs_data_set_double(settings, S_OVERSHOOT_LIMIT, 0.035);
 		obs_data_set_double(settings, S_SKIN_PROTECT, 65.0);
-		obs_data_set_double(settings, S_BACKPROJ_STRENGTH, 35.0);
+		obs_data_set_double(settings, S_BACKPROJ_STRENGTH, 0.0);
 		obs_data_set_bool(settings, S_CHROMA_BICUBIC, true);
 		if (g_nvvfx_supports_ar)
 			obs_data_set_bool(settings, S_ENABLE_AR, false);
@@ -2988,50 +3564,68 @@ static bool on_verify_clicked(obs_properties_t *ppts, obs_property_t *p, void *d
 {
 	UNUSED_PARAMETER(p);
 	UNUSED_PARAMETER(data);
-	struct nv_superresolution_data *filter =
-		(struct nv_superresolution_data *)obs_properties_get_param(ppts);
+	struct nv_sr_prop_ctx *pctx = (struct nv_sr_prop_ctx *)obs_properties_get_param(ppts);
+	obs_source_t *src = (pctx && pctx->weak_src) ? obs_weak_source_get_source(pctx->weak_src) : NULL;
+	struct nv_superresolution_data *filter = src ? pctx->filter : NULL;
+
 #ifdef _WIN32
-	d3d11_vsr_caps_t caps;
-	if (d3d11_vsr_probe_caps(&caps)) {
-		g_d3d11_vsr_supported = caps.vsr_api_supported;
-		g_d3d11_truehdr_supported = caps.truehdr_api_supported;
+	/*
+	 * NVIDIA's RTX VSR driver allows only a single active hardware VSR session per GPU.
+	 * If this filter already has a live verified D3D11 VSR session running, skip spawning a
+	 * competing probe D3D11 device (avoids UI hitch & driver contention during live broadcast).
+	 */
+	bool live_session_active = filter && rtx_atomic_get(&filter->vsr_live_active) &&
+				   d3d11_vsr_is_driver_dll_loaded();
+	if (live_session_active && rtx_atomic_get(&g_d3d11_vsr_ai_verified)) {
+		info("D3D11 VSR status verified via active live session (skipped competing probe device)");
+	} else {
+		d3d11_vsr_caps_t caps;
+		if (d3d11_vsr_probe_caps(&caps)) {
+			rtx_atomic_set(&g_d3d11_vsr_supported, caps.vsr_api_supported);
+			rtx_atomic_set(&g_d3d11_truehdr_supported, caps.truehdr_api_supported);
 
-		/*
-		 * NVIDIA's RTX VSR driver enforces a single active hardware VSR session per GPU.
-		 * If this OBS process ALREADY has a live verified D3D11 VSR filter running
-		 * (nvdlppx.dll loaded + active VSR stream), a 2nd probe D3D11 device can be
-		 * denied by the driver (L1=0.0). Do not overwrite verified state with a
-		 * false negative caused by self-contention.
-		 */
-		bool live_session_active = filter && filter->d3d11_vsr &&
-					   d3d11_vsr_is_vsr_active(filter->d3d11_vsr) &&
-					   d3d11_vsr_is_driver_dll_loaded();
-		if (caps.vsr_ai_verified) {
-			g_d3d11_vsr_ai_verified = true;
-		} else if (g_d3d11_vsr_ai_verified && live_session_active) {
-			info("D3D11 VSR re-probe skipped overwrite: live VSR session is already active (L1=%.2f, dll=%s)",
-			     caps.vsr_probe_l1, caps.vsr_dll_loaded ? "loaded" : "none");
-		} else {
-			g_d3d11_vsr_ai_verified = false;
+			if (caps.vsr_ai_verified) {
+				rtx_atomic_set(&g_d3d11_vsr_ai_verified, true);
+			} else if (rtx_atomic_get(&g_d3d11_vsr_ai_verified) && live_session_active) {
+				info("D3D11 VSR re-probe skipped overwrite: live VSR session is already active (L1=%.2f, dll=%s)",
+				     caps.vsr_probe_l1, caps.vsr_dll_loaded ? "loaded" : "none");
+			} else {
+				rtx_atomic_set(&g_d3d11_vsr_ai_verified, false);
+			}
+
+			info("D3D11 VSR status refreshed | GPU: %s | AI Active: %s (probe L1=%.2f, dll=%s) | TrueHDR: %s",
+			     caps.gpu_name,
+			     rtx_atomic_get(&g_d3d11_vsr_ai_verified) ? "YES" : "NO",
+			     caps.vsr_probe_l1,
+			     caps.vsr_dll_loaded ? "loaded" : "none",
+			     rtx_atomic_get(&g_d3d11_truehdr_supported) ? "yes" : "no");
 		}
-
-		info("D3D11 VSR status refreshed | GPU: %s | AI Active: %s (probe L1=%.2f, dll=%s) | TrueHDR: %s",
-		     caps.gpu_name,
-		     g_d3d11_vsr_ai_verified ? "YES" : "NO",
-		     caps.vsr_probe_l1,
-		     caps.vsr_dll_loaded ? "loaded" : "none",
-		     g_d3d11_truehdr_supported ? "yes" : "no");
 	}
 #endif
-	if (filter)
-		update_validation_messages(ppts, filter, filter->type, filter->apply_ar);
+	if (filter) {
+		rtx_mutex_lock(&filter->settings_mutex);
+		int cur_type = filter->pending.type;
+		bool cur_ar = filter->pending.apply_ar;
+		rtx_mutex_unlock(&filter->settings_mutex);
+		update_validation_messages(ppts, filter, cur_type, cur_ar);
+	}
+	if (src)
+		obs_source_release(src);
 	return true;
 }
 
 static obs_properties_t *nv_superres_filter_properties(void *data)
 {
 	struct nv_superresolution_data *filter = (struct nv_superresolution_data *)data;
-	obs_properties_t *ppts = obs_properties_create_param(filter, NULL);
+	struct nv_sr_prop_ctx *pctx = NULL;
+	if (filter && filter->context) {
+		pctx = (struct nv_sr_prop_ctx *)bzalloc(sizeof(*pctx));
+		if (pctx) {
+			pctx->weak_src = obs_source_get_weak_source(filter->context);
+			pctx->filter = filter;
+		}
+	}
+	obs_properties_t *ppts = obs_properties_create_param(pctx, nv_sr_prop_ctx_destroy);
 
 	/* ---------------- Basic View (7 Essential Controls) ---------------- */
 
@@ -3059,7 +3653,7 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 #ifdef _WIN32
 	if (g_nvvfx_supports_sr)
 		obs_property_list_add_int(filter_type, TEXT_FILTER_SR, S_TYPE_SR);
-	if (g_d3d11_vsr_supported)
+	if (rtx_atomic_get(&g_d3d11_vsr_supported))
 		obs_property_list_add_int(filter_type, TEXT_FILTER_D3D11_VSR, S_TYPE_D3D11_VSR);
 #endif
 	obs_property_list_add_int(filter_type, TEXT_FILTER_FSRCNNX, S_TYPE_FSRCNNX);
@@ -3165,7 +3759,7 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 	obs_property_t *alpha = obs_properties_add_bool(grp_db, S_PRESERVE_ALPHA, TEXT_PRESERVE_ALPHA);
 	obs_property_set_long_description(alpha, TEXT_PRESERVE_ALPHA_DESC);
 
-	if (g_d3d11_truehdr_supported) {
+	if (rtx_atomic_get(&g_d3d11_truehdr_supported)) {
 		obs_property_t *hdr = obs_properties_add_bool(grp_db, S_ENABLE_TRUEHDR, TEXT_TRUEHDR);
 		obs_property_set_long_description(hdr, TEXT_TRUEHDR_DESC);
 	}
@@ -3190,7 +3784,7 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 		obs_property_list_add_int(ar_modes, TEXT_AR_MODE_STRONG, S_MODE_STRONG);
 	}
 
-	obs_properties_add_button2(grp_db, S_PROPS_VERIFY, TEXT_BUTTON_VERIFY, on_verify_clicked, filter);
+	obs_properties_add_button2(grp_db, S_PROPS_VERIFY, TEXT_BUTTON_VERIFY, on_verify_clicked, NULL);
 
 	obs_property_t *p_grp_db = obs_properties_add_group(
 		ppts, S_GRP_DIAG_BACKEND, TEXT_GRP_DIAG_BACKEND, OBS_GROUP_NORMAL, grp_db);
@@ -3212,8 +3806,13 @@ static obs_properties_t *nv_superres_filter_properties(void *data)
 	obs_property_t *p_war = obs_properties_add_text(ppts, S_INVALID_WARNING_AR, TEXT_INVALID_WARNING_AR, OBS_TEXT_INFO);
 	obs_property_text_set_info_type(p_war, OBS_TEXT_INFO_WARNING);
 
-	if (filter)
-		update_validation_messages(ppts, filter, filter->type, filter->apply_ar);
+	if (filter) {
+		rtx_mutex_lock(&filter->settings_mutex);
+		int cur_type = filter->pending.type;
+		bool cur_ar = filter->pending.apply_ar;
+		rtx_mutex_unlock(&filter->settings_mutex);
+		update_validation_messages(ppts, filter, cur_type, cur_ar);
+	}
 	return ppts;
 }
 
@@ -3234,7 +3833,7 @@ static void nv_superres_filter_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, S_DETAIL_BLEND, 130.0);
 	obs_data_set_default_double(settings, S_DETAIL_CORE, 0.005);
 	obs_data_set_default_double(settings, S_OVERSHOOT_LIMIT, 0.035);
-	obs_data_set_default_double(settings, S_BACKPROJ_STRENGTH, 35.0);
+	obs_data_set_default_double(settings, S_BACKPROJ_STRENGTH, 0.0);
 	obs_data_set_default_double(settings, S_SKIN_PROTECT, 65.0);
 	obs_data_set_default_bool(settings, S_CHROMA_BICUBIC, true);
 	obs_data_set_default_double(settings, S_COMPARE_SPLIT, 0.0);
@@ -3284,17 +3883,17 @@ bool load_nv_superresolution_filter(void)
 	if (d3d11_vsr_probe_caps(&caps)) {
 		strncpy(g_gpu_name, caps.gpu_name, sizeof(g_gpu_name) - 1);
 		g_gpu_name[sizeof(g_gpu_name) - 1] = '\0';
-		g_d3d11_vsr_supported = caps.vsr_api_supported;
-		g_d3d11_vsr_ai_verified = caps.vsr_ai_verified;
-		g_d3d11_truehdr_supported = caps.truehdr_api_supported;
+		rtx_atomic_set(&g_d3d11_vsr_supported, caps.vsr_api_supported);
+		rtx_atomic_set(&g_d3d11_vsr_ai_verified, caps.vsr_ai_verified);
+		rtx_atomic_set(&g_d3d11_truehdr_supported, caps.truehdr_api_supported);
 
 		info("GPU detected: %s | D3D11 VSR API: %s (AI Active: %s, L1=%.2f, dll=%s) | RTX TrueHDR: %s",
 		     g_gpu_name,
-		     g_d3d11_vsr_supported ? "yes" : "no",
-		     g_d3d11_vsr_ai_verified ? "YES - VERIFIED" : "NO - Enable Super Resolution in NVIDIA App!",
+		     rtx_atomic_get(&g_d3d11_vsr_supported) ? "yes" : "no",
+		     rtx_atomic_get(&g_d3d11_vsr_ai_verified) ? "YES - VERIFIED" : "NO - Enable Super Resolution in NVIDIA App!",
 		     caps.vsr_probe_l1,
 		     caps.vsr_dll_loaded ? "loaded" : "none",
-		     g_d3d11_truehdr_supported ? "yes" : "no");
+		     rtx_atomic_get(&g_d3d11_truehdr_supported) ? "yes" : "no");
 	}
 
 	const char *cstr = NULL;

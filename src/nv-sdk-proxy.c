@@ -25,11 +25,13 @@ Upgrades over v1.2 (NVVideoEffectsProxy.cpp / nvCVImageProxy.cpp):
 #include "include/nvvfx.h"
 
 /* Thread-safe one-time init state */
+static INIT_ONCE g_sdk_dir_once = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE g_vfx_init_once = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE g_cv_init_once = INIT_ONCE_STATIC_INIT;
 static HMODULE g_vfx_lib = NULL;
 static HMODULE g_cv_lib = NULL;
 static wchar_t g_sdk_dir[MAX_PATH] = {0};
+static bool g_sdk_dir_ok = false;
 static char g_sdk_version_str[64] = "unknown";
 
 static void query_dll_version(const wchar_t *dll_path, char *out_buf, size_t out_len)
@@ -58,51 +60,56 @@ static void query_dll_version(const wchar_t *dll_path, char *out_buf, size_t out
 	HeapFree(GetProcessHeap(), 0, ver_data);
 }
 
-static bool resolve_sdk_directory(wchar_t *out_dir, size_t out_chars)
+static BOOL CALLBACK init_sdk_dir_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
-	if (g_sdk_dir[0] != L'\0') {
-		wcsncpy(out_dir, g_sdk_dir, out_chars - 1);
-		out_dir[out_chars - 1] = L'\0';
-		return true;
-	}
+	(void)once;
+	(void)param;
+	(void)ctx;
 
 	wchar_t env_buf[MAX_PATH] = {0};
 	DWORD n = GetEnvironmentVariableW(L"NV_VIDEO_EFFECTS_PATH", env_buf, MAX_PATH);
 	if (n > 0 && n < MAX_PATH) {
 		if (wcscmp(env_buf, L"USE_APP_PATH") == 0) {
-			/* Load from application directory */
 			DWORD mod_len = GetModuleFileNameW(NULL, env_buf, MAX_PATH);
 			if (mod_len > 0 && mod_len < MAX_PATH) {
 				wchar_t *slash = wcsrchr(env_buf, L'\\');
 				if (slash)
 					*(slash + 1) = L'\0';
 				wcsncpy(g_sdk_dir, env_buf, MAX_PATH - 1);
-				wcsncpy(out_dir, g_sdk_dir, out_chars - 1);
-				out_dir[out_chars - 1] = L'\0';
-				return true;
+				g_sdk_dir[MAX_PATH - 1] = L'\0';
+				g_sdk_dir_ok = true;
+				return TRUE;
 			}
 		} else {
-			/* User/app specified an explicit custom SDK path */
 			size_t len = wcslen(env_buf);
 			if (len > 0 && env_buf[len - 1] != L'\\' && len + 1 < MAX_PATH) {
 				env_buf[len] = L'\\';
 				env_buf[len + 1] = L'\0';
 			}
 			wcsncpy(g_sdk_dir, env_buf, MAX_PATH - 1);
-			wcsncpy(out_dir, g_sdk_dir, out_chars - 1);
-			out_dir[out_chars - 1] = L'\0';
-			return true;
+			g_sdk_dir[MAX_PATH - 1] = L'\0';
+			g_sdk_dir_ok = true;
+			return TRUE;
 		}
 	}
 
 	wchar_t pf[MAX_PATH] = {0};
 	n = GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
-	if (n == 0 || n >= MAX_PATH)
+	if (n > 0 && n < MAX_PATH) {
+		_snwprintf(g_sdk_dir, MAX_PATH, L"%s\\NVIDIA Corporation\\NVIDIA Video Effects\\", pf);
+		g_sdk_dir[MAX_PATH - 1] = L'\0';
+		g_sdk_dir_ok = true;
+	}
+	return TRUE;
+}
+
+static bool resolve_sdk_directory(wchar_t *out_dir, size_t out_chars)
+{
+	if (!out_dir || out_chars == 0)
 		return false;
-
-	_snwprintf(g_sdk_dir, MAX_PATH, L"%s\\NVIDIA Corporation\\NVIDIA Video Effects\\", pf);
-	g_sdk_dir[MAX_PATH - 1] = L'\0';
-
+	InitOnceExecuteOnce(&g_sdk_dir_once, init_sdk_dir_once, NULL, NULL);
+	if (!g_sdk_dir_ok || g_sdk_dir[0] == L'\0')
+		return false;
 	wcsncpy(out_dir, g_sdk_dir, out_chars - 1);
 	out_dir[out_chars - 1] = L'\0';
 	return true;
@@ -212,19 +219,28 @@ const char *rtx_get_maxine_sdk_version_str(void)
 
 /* -------------------- NVVideoEffects.dll Proxies -------------------- */
 
-#define VFX_PROC(ret, name, params, args, err_ret)                                  \
-	ret NvVFX_API name params                                                   \
-	{                                                                           \
-		typedef ret(NvVFX_API * fn_t) params;                               \
-		static fn_t fn = NULL;                                              \
-		if (!fn) {                                                          \
-			HMODULE lib = get_vfx_lib();                                \
-			if (lib)                                                    \
-				fn = (fn_t)(void *)GetProcAddress(lib, #name);      \
-		}                                                                   \
-		if (!fn)                                                            \
-			return err_ret;                                             \
-		return fn args;                                                     \
+/* Thread-safe atomic pointer cache helper */
+static void *resolve_proc_atomic(void *volatile *slot, HMODULE lib, const char *proc_name)
+{
+	void *p = InterlockedCompareExchangePointer(slot, NULL, NULL);
+	if (!p && lib) {
+		void *loaded = (void *)GetProcAddress(lib, proc_name);
+		if (loaded)
+			InterlockedCompareExchangePointer(slot, loaded, NULL);
+		p = loaded;
+	}
+	return p;
+}
+
+#define VFX_PROC(ret, name, params, args, err_ret)                                            \
+	ret NvVFX_API name params                                                             \
+	{                                                                                     \
+		typedef ret(NvVFX_API * fn_t) params;                                         \
+		static void *volatile fn_slot = NULL;                                         \
+		fn_t fn = (fn_t)resolve_proc_atomic(&fn_slot, get_vfx_lib(), #name);          \
+		if (!fn)                                                                      \
+			return err_ret;                                                       \
+		return fn args;                                                               \
 	}
 
 VFX_PROC(NvCV_Status, NvVFX_GetVersion, (unsigned int *version), (version), NVCV_ERR_LIBRARY)
@@ -250,31 +266,23 @@ VFX_PROC(NvCV_Status, NvVFX_CudaStreamDestroy, (CUstream stream), (stream), NVCV
 void NvVFX_API NvVFX_DestroyEffect(NvVFX_Handle obj)
 {
 	typedef void(NvVFX_API * fn_t)(NvVFX_Handle);
-	static fn_t fn = NULL;
-	if (!fn) {
-		HMODULE lib = get_vfx_lib();
-		if (lib)
-			fn = (fn_t)(void *)GetProcAddress(lib, "NvVFX_DestroyEffect");
-	}
+	static void *volatile fn_slot = NULL;
+	fn_t fn = (fn_t)resolve_proc_atomic(&fn_slot, get_vfx_lib(), "NvVFX_DestroyEffect");
 	if (fn)
 		fn(obj);
 }
 
 /* -------------------- NVCVImage.dll Proxies -------------------- */
 
-#define CV_PROC(ret, name, params, args, err_ret)                                   \
-	ret NvCV_API name params                                                    \
-	{                                                                           \
-		typedef ret(NvCV_API * fn_t) params;                                \
-		static fn_t fn = NULL;                                              \
-		if (!fn) {                                                          \
-			HMODULE lib = get_cv_lib();                                 \
-			if (lib)                                                    \
-				fn = (fn_t)(void *)GetProcAddress(lib, #name);      \
-		}                                                                   \
-		if (!fn)                                                            \
-			return err_ret;                                             \
-		return fn args;                                                     \
+#define CV_PROC(ret, name, params, args, err_ret)                                             \
+	ret NvCV_API name params                                                              \
+	{                                                                                     \
+		typedef ret(NvCV_API * fn_t) params;                                          \
+		static void *volatile fn_slot = NULL;                                         \
+		fn_t fn = (fn_t)resolve_proc_atomic(&fn_slot, get_cv_lib(), #name);           \
+		if (!fn)                                                                      \
+			return err_ret;                                                       \
+		return fn args;                                                               \
 	}
 
 CV_PROC(NvCV_Status, NvCVImage_Init,
@@ -317,12 +325,8 @@ CV_PROC(NvCV_Status, NvCVImage_InitFromD3D11Texture,
 void NvCV_API NvCVImage_Dealloc(NvCVImage *im)
 {
 	typedef void(NvCV_API * fn_t)(NvCVImage *);
-	static fn_t fn = NULL;
-	if (!fn) {
-		HMODULE lib = get_cv_lib();
-		if (lib)
-			fn = (fn_t)(void *)GetProcAddress(lib, "NvCVImage_Dealloc");
-	}
+	static void *volatile fn_slot = NULL;
+	fn_t fn = (fn_t)resolve_proc_atomic(&fn_slot, get_cv_lib(), "NvCVImage_Dealloc");
 	if (fn)
 		fn(im);
 }
@@ -330,12 +334,8 @@ void NvCV_API NvCVImage_Dealloc(NvCVImage *im)
 void NvCV_API NvCVImage_Destroy(NvCVImage *im)
 {
 	typedef void(NvCV_API * fn_t)(NvCVImage *);
-	static fn_t fn = NULL;
-	if (!fn) {
-		HMODULE lib = get_cv_lib();
-		if (lib)
-			fn = (fn_t)(void *)GetProcAddress(lib, "NvCVImage_Destroy");
-	}
+	static void *volatile fn_slot = NULL;
+	fn_t fn = (fn_t)resolve_proc_atomic(&fn_slot, get_cv_lib(), "NvCVImage_Destroy");
 	if (fn)
 		fn(im);
 }
@@ -343,12 +343,8 @@ void NvCV_API NvCVImage_Destroy(NvCVImage *im)
 const char *NvCV_API NvCV_GetErrorStringFromCode(NvCV_Status code)
 {
 	typedef const char *(NvCV_API * fn_t)(NvCV_Status);
-	static fn_t fn = NULL;
-	if (!fn) {
-		HMODULE lib = get_cv_lib();
-		if (lib)
-			fn = (fn_t)(void *)GetProcAddress(lib, "NvCV_GetErrorStringFromCode");
-	}
+	static void *volatile fn_slot = NULL;
+	fn_t fn = (fn_t)resolve_proc_atomic(&fn_slot, get_cv_lib(), "NvCV_GetErrorStringFromCode");
 	if (!fn)
 		return "Cannot find NVCVImage.dll or its dependencies";
 	return fn(code);

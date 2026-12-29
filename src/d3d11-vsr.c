@@ -151,6 +151,11 @@ d3d11_vsr_ctx_t *d3d11_vsr_create_from_device(ID3D11Device *device)
 	ctx->device = device;
 	ID3D11Device_AddRef(ctx->device);
 	ID3D11Device_GetImmediateContext(ctx->device, &ctx->imm_ctx);
+	if (!ctx->imm_ctx) {
+		ctx->last_hr = E_POINTER;
+		d3d11_vsr_destroy(ctx);
+		return NULL;
+	}
 
 	query_adapter_info(ctx->device, &ctx->is_nvidia, NULL, 0);
 
@@ -197,9 +202,9 @@ void d3d11_vsr_reset_views(d3d11_vsr_ctx_t *ctx)
 	SAFE_RELEASE(ctx->rgb_in_view);
 	SAFE_RELEASE(ctx->direct_in_view);
 	SAFE_RELEASE(ctx->out_view);
-	ctx->cached_rgb_in_tex = NULL;
-	ctx->cached_direct_in_tex = NULL;
-	ctx->cached_out_tex = NULL;
+	SAFE_RELEASE(ctx->cached_rgb_in_tex);
+	SAFE_RELEASE(ctx->cached_direct_in_tex);
+	SAFE_RELEASE(ctx->cached_out_tex);
 }
 
 static void destroy_nv12_stage(d3d11_vsr_ctx_t *ctx)
@@ -210,7 +215,7 @@ static void destroy_nv12_stage(d3d11_vsr_ctx_t *ctx)
 	SAFE_RELEASE(ctx->nv12_tex);
 	SAFE_RELEASE(ctx->conv_vp);
 	SAFE_RELEASE(ctx->conv_enum);
-	ctx->cached_rgb_in_tex = NULL;
+	SAFE_RELEASE(ctx->cached_rgb_in_tex);
 }
 
 void d3d11_vsr_destroy(d3d11_vsr_ctx_t *ctx)
@@ -359,6 +364,10 @@ bool d3d11_vsr_configure(d3d11_vsr_ctx_t *ctx, const d3d11_vsr_params_t *params)
 	bool want_nv12 = ctx->is_nvidia && !params->input_is_hdr_linear && params->enable_truehdr;
 
 	if (recreate || want_nv12 != ctx->use_nv12_stage) {
+		ctx->configured = false;
+		ctx->vsr_active = false;
+		ctx->truehdr_active = false;
+		ctx->use_nv12_stage = false;
 		d3d11_vsr_reset_views(ctx);
 		destroy_nv12_stage(ctx);
 		SAFE_RELEASE(ctx->vp);
@@ -477,6 +486,8 @@ bool d3d11_vsr_configure(d3d11_vsr_ctx_t *ctx, const d3d11_vsr_params_t *params)
 				ctx->truehdr_ever_enabled = true;
 			} else if (want_hdr) {
 				ctx->last_hr = hr;
+				ID3D11VideoContext1_VideoProcessorSetOutputColorSpace1(
+					ctx->video_ctx1, ctx->vp, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
 			}
 		}
 	}
@@ -487,13 +498,16 @@ bool d3d11_vsr_configure(d3d11_vsr_ctx_t *ctx, const d3d11_vsr_params_t *params)
 	return true;
 }
 
-static bool is_typeless_format(DXGI_FORMAT fmt)
+static bool is_typeless_or_srgb_format(DXGI_FORMAT fmt)
 {
 	switch (fmt) {
 	case DXGI_FORMAT_B8G8R8A8_TYPELESS:
 	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
 	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
 	case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
 		return true;
 	default:
 		return false;
@@ -504,10 +518,13 @@ static DXGI_FORMAT concrete_unorm_format(DXGI_FORMAT fmt)
 {
 	switch (fmt) {
 	case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
 		return DXGI_FORMAT_B8G8R8A8_UNORM;
 	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
 		return DXGI_FORMAT_R8G8B8A8_UNORM;
 	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
 		return DXGI_FORMAT_B8G8R8X8_UNORM;
 	case DXGI_FORMAT_R10G10B10A2_TYPELESS:
 		return DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -519,8 +536,9 @@ static DXGI_FORMAT concrete_unorm_format(DXGI_FORMAT fmt)
 static ID3D11Texture2D *ensure_compat_input(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *src_tex,
 					    const D3D11_TEXTURE2D_DESC *src_desc)
 {
-	bool need_copy = is_typeless_format(src_desc->Format) ||
-			 ((src_desc->BindFlags & D3D11_BIND_RENDER_TARGET) == 0);
+	bool need_copy = is_typeless_or_srgb_format(src_desc->Format) ||
+			 ((src_desc->BindFlags & D3D11_BIND_RENDER_TARGET) == 0) ||
+			 src_desc->MipLevels > 1u || src_desc->ArraySize > 1u;
 	if (!need_copy)
 		return src_tex;
 
@@ -529,11 +547,11 @@ static ID3D11Texture2D *ensure_compat_input(d3d11_vsr_ctx_t *ctx, ID3D11Texture2
 	    ctx->compat_in_h != src_desc->Height || ctx->compat_in_fmt != target_fmt) {
 		if (ctx->cached_rgb_in_tex == ctx->compat_in_tex) {
 			SAFE_RELEASE(ctx->rgb_in_view);
-			ctx->cached_rgb_in_tex = NULL;
+			SAFE_RELEASE(ctx->cached_rgb_in_tex);
 		}
 		if (ctx->cached_direct_in_tex == ctx->compat_in_tex) {
 			SAFE_RELEASE(ctx->direct_in_view);
-			ctx->cached_direct_in_tex = NULL;
+			SAFE_RELEASE(ctx->cached_direct_in_tex);
 		}
 		SAFE_RELEASE(ctx->compat_in_tex);
 
@@ -559,8 +577,8 @@ static ID3D11Texture2D *ensure_compat_input(d3d11_vsr_ctx_t *ctx, ID3D11Texture2
 		ctx->compat_in_fmt = target_fmt;
 	}
 
-	ID3D11DeviceContext_CopyResource(ctx->imm_ctx, (ID3D11Resource *)ctx->compat_in_tex,
-					 (ID3D11Resource *)src_tex);
+	ID3D11DeviceContext_CopySubresourceRegion(ctx->imm_ctx, (ID3D11Resource *)ctx->compat_in_tex, 0,
+						  0, 0, 0, (ID3D11Resource *)src_tex, 0, NULL);
 	return ctx->compat_in_tex;
 }
 
@@ -600,7 +618,7 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 		/* Stage 1: GPU BGRA/RGBA -> NV12 (1:1) */
 		if (ctx->cached_rgb_in_tex != effective_in || !ctx->rgb_in_view) {
 			SAFE_RELEASE(ctx->rgb_in_view);
-			ctx->cached_rgb_in_tex = NULL;
+			SAFE_RELEASE(ctx->cached_rgb_in_tex);
 
 			D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd;
 			memset(&ivd, 0, sizeof(ivd));
@@ -613,6 +631,7 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 				return false;
 			}
 			ctx->cached_rgb_in_tex = effective_in;
+			ID3D11Texture2D_AddRef(ctx->cached_rgb_in_tex);
 		}
 
 		D3D11_VIDEO_PROCESSOR_STREAM s1;
@@ -633,7 +652,7 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 		/* Direct BGRA/RGBA 4:4:4 pass (full chroma VSR) */
 		if (ctx->cached_direct_in_tex != effective_in || !ctx->direct_in_view) {
 			SAFE_RELEASE(ctx->direct_in_view);
-			ctx->cached_direct_in_tex = NULL;
+			SAFE_RELEASE(ctx->cached_direct_in_tex);
 
 			D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd;
 			memset(&ivd, 0, sizeof(ivd));
@@ -646,13 +665,14 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 				return false;
 			}
 			ctx->cached_direct_in_tex = effective_in;
+			ID3D11Texture2D_AddRef(ctx->cached_direct_in_tex);
 		}
 		stage2_in = ctx->direct_in_view;
 	}
 
 	if (ctx->cached_out_tex != output_tex || !ctx->out_view) {
 		SAFE_RELEASE(ctx->out_view);
-		ctx->cached_out_tex = NULL;
+		SAFE_RELEASE(ctx->cached_out_tex);
 
 		D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd;
 		memset(&ovd, 0, sizeof(ovd));
@@ -665,6 +685,7 @@ bool d3d11_vsr_process(d3d11_vsr_ctx_t *ctx, ID3D11Texture2D *input_tex,
 			return false;
 		}
 		ctx->cached_out_tex = output_tex;
+		ID3D11Texture2D_AddRef(ctx->cached_out_tex);
 	}
 
 	/* Stage 2: Main VideoProcessorBlt with VSR / TrueHDR */
@@ -700,6 +721,12 @@ static bool probe_readback_bytes(ID3D11Device *dev, ID3D11DeviceContext *ctx,
 
 	D3D11_MAPPED_SUBRESOURCE m;
 	if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
+		SAFE_RELEASE(st);
+		return false;
+	}
+
+	if (!m.pData || m.RowPitch < d.Width * 4u) {
+		ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)st, 0);
 		SAFE_RELEASE(st);
 		return false;
 	}

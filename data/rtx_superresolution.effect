@@ -546,6 +546,7 @@ float4 PSLinearMultiply(FragData f_in) : TARGET
 float4 PSLinearTonemap(FragData f_in) : TARGET
 {
 	float4 rgba = SampleUpscaledLinear(f_in.uv);
+	rgba.rgb = max(rgba.rgb, float3(0.0, 0.0, 0.0));
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
 	rgba.rgb = rec2020_to_rec709(rgba.rgb);
@@ -555,7 +556,7 @@ float4 PSLinearTonemap(FragData f_in) : TARGET
 float4 PSLinearMultiplyTonemap(FragData f_in) : TARGET
 {
 	float4 rgba = SampleUpscaledLinear(f_in.uv);
-	rgba.rgb *= multiplier;
+	rgba.rgb = max(rgba.rgb * multiplier, float3(0.0, 0.0, 0.0));
 	rgba.rgb = rec709_to_rec2020(rgba.rgb);
 	rgba.rgb = reinhard(rgba.rgb);
 	rgba.rgb = rec2020_to_rec709(rgba.rgb);

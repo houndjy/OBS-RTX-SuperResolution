@@ -237,6 +237,8 @@ bool metalfx_configure(metalfx_ctx_t *raw_ctx, uint32_t in_w, uint32_t in_h,
 								   iosurface:ctx.outSurface
 								       plane:0];
 			if (!ctx.mtlInTex || !ctx.mtlOutTex) {
+				ctx.mtlInTex = nil;
+				ctx.mtlOutTex = nil;
 				[ctx releaseGLBridge];
 				return false;
 			}
@@ -245,19 +247,31 @@ bool metalfx_configure(metalfx_ctx_t *raw_ctx, uint32_t in_w, uint32_t in_h,
 			GLenum gl_format = is_hdr_linear ? GL_RGBA : GL_BGRA;
 			GLenum gl_type = is_hdr_linear ? GL_HALF_FLOAT : GL_UNSIGNED_INT_8_8_8_8_REV;
 
+			GLint prev_rect_tex = 0;
+			glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &prev_rect_tex);
+
 			GLuint in_tex = 0, out_tex = 0, fbo_r = 0, fbo_d = 0;
 			glGenTextures(1, &in_tex);
 			glBindTexture(GL_TEXTURE_RECTANGLE, in_tex);
-			CGLTexImageIOSurface2D(cgl, GL_TEXTURE_RECTANGLE, gl_internal,
-					       (GLsizei)in_w, (GLsizei)in_h, gl_format, gl_type,
-					       ctx.inSurface, 0);
+			CGLError err_in = CGLTexImageIOSurface2D(cgl, GL_TEXTURE_RECTANGLE, gl_internal,
+								 (GLsizei)in_w, (GLsizei)in_h, gl_format, gl_type,
+								 ctx.inSurface, 0);
 
 			glGenTextures(1, &out_tex);
 			glBindTexture(GL_TEXTURE_RECTANGLE, out_tex);
-			CGLTexImageIOSurface2D(cgl, GL_TEXTURE_RECTANGLE, gl_internal,
-					       (GLsizei)out_w, (GLsizei)out_h, gl_format, gl_type,
-					       ctx.outSurface, 0);
-			glBindTexture(GL_TEXTURE_RECTANGLE, 0);
+			CGLError err_out = CGLTexImageIOSurface2D(cgl, GL_TEXTURE_RECTANGLE, gl_internal,
+								  (GLsizei)out_w, (GLsizei)out_h, gl_format, gl_type,
+								  ctx.outSurface, 0);
+			glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)prev_rect_tex);
+
+			if (err_in != kCGLNoError || err_out != kCGLNoError) {
+				glDeleteTextures(1, &in_tex);
+				glDeleteTextures(1, &out_tex);
+				ctx.mtlInTex = nil;
+				ctx.mtlOutTex = nil;
+				[ctx releaseGLBridge];
+				return false;
+			}
 
 			glGenFramebuffers(1, &fbo_r);
 			glGenFramebuffers(1, &fbo_d);
@@ -271,8 +285,11 @@ bool metalfx_configure(metalfx_ctx_t *raw_ctx, uint32_t in_w, uint32_t in_h,
 			out_desc.storageMode = MTLStorageModePrivate;
 			ctx.mtlInTex = [ctx.device newTextureWithDescriptor:in_desc];
 			ctx.mtlOutTex = [ctx.device newTextureWithDescriptor:out_desc];
-			if (!ctx.mtlInTex || !ctx.mtlOutTex)
+			if (!ctx.mtlInTex || !ctx.mtlOutTex) {
+				ctx.mtlInTex = nil;
+				ctx.mtlOutTex = nil;
 				return false;
+			}
 		}
 
 		MTLFXSpatialScalerDescriptor *sd = [[MTLFXSpatialScalerDescriptor alloc] init];
@@ -288,6 +305,8 @@ bool metalfx_configure(metalfx_ctx_t *raw_ctx, uint32_t in_w, uint32_t in_h,
 
 		id<MTLFXSpatialScaler> scaler = [sd newSpatialScalerWithDevice:ctx.device];
 		if (!scaler) {
+			ctx.mtlInTex = nil;
+			ctx.mtlOutTex = nil;
 			[ctx releaseGLBridge];
 			return false;
 		}
@@ -314,28 +333,6 @@ static BOOL rebuild_metal_textures_for_formats(MetalFXContext *ctx,
 					       MTLPixelFormat in_fmt,
 					       MTLPixelFormat out_fmt)
 {
-	MTLTextureDescriptor *in_desc =
-		[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:in_fmt
-								   width:ctx.inW
-								  height:ctx.inH
-							       mipmapped:NO];
-	in_desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-	in_desc.storageMode = MTLStorageModePrivate;
-
-	MTLTextureDescriptor *out_desc =
-		[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_fmt
-								   width:ctx.outW
-								  height:ctx.outH
-							       mipmapped:NO];
-	out_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
-			 MTLTextureUsageShaderWrite;
-	out_desc.storageMode = MTLStorageModePrivate;
-
-	id<MTLTexture> new_in = [ctx.device newTextureWithDescriptor:in_desc];
-	id<MTLTexture> new_out = [ctx.device newTextureWithDescriptor:out_desc];
-	if (!new_in || !new_out)
-		return NO;
-
 	MTLFXSpatialScalerDescriptor *sd = [[MTLFXSpatialScalerDescriptor alloc] init];
 	sd.inputWidth = ctx.inW;
 	sd.inputHeight = ctx.inH;
@@ -349,6 +346,27 @@ static BOOL rebuild_metal_textures_for_formats(MetalFXContext *ctx,
 
 	id<MTLFXSpatialScaler> new_scaler = [sd newSpatialScalerWithDevice:ctx.device];
 	if (!new_scaler)
+		return NO;
+
+	MTLTextureDescriptor *in_desc =
+		[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:in_fmt
+								   width:ctx.inW
+								  height:ctx.inH
+							       mipmapped:NO];
+	in_desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | new_scaler.colorTextureUsage;
+	in_desc.storageMode = MTLStorageModePrivate;
+
+	MTLTextureDescriptor *out_desc =
+		[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_fmt
+								   width:ctx.outW
+								  height:ctx.outH
+							       mipmapped:NO];
+	out_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | new_scaler.outputTextureUsage;
+	out_desc.storageMode = MTLStorageModePrivate;
+
+	id<MTLTexture> new_in = [ctx.device newTextureWithDescriptor:in_desc];
+	id<MTLTexture> new_out = [ctx.device newTextureWithDescriptor:out_desc];
+	if (!new_in || !new_out)
 		return NO;
 
 	new_scaler.inputContentWidth = ctx.inW;
@@ -398,9 +416,19 @@ bool metalfx_process(metalfx_ctx_t *raw_ctx, void *in_tex_obj, void *out_tex_obj
 			glBlitFramebuffer(0, 0, (GLint)ctx.inW, (GLint)ctx.inH,
 					  0, 0, (GLint)ctx.inW, (GLint)ctx.inH,
 					  GL_COLOR_BUFFER_BIT, GL_NEAREST);
-			glFlush();
+			/* Ensure GL writes to shared IOSurface complete before MetalFX reads it */
+			glFinish();
 
 			id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];
+			if (!cmd) {
+				glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+				glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE, 0, 0);
+				glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read_fbo);
+				glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw_fbo);
+				if (prev_scissor)
+					glEnable(GL_SCISSOR_TEST);
+				return false;
+			}
 			scaler.colorTexture = ctx.mtlInTex;
 			scaler.outputTexture = ctx.mtlOutTex;
 			[scaler encodeToCommandBuffer:cmd];
@@ -417,6 +445,9 @@ bool metalfx_process(metalfx_ctx_t *raw_ctx, void *in_tex_obj, void *out_tex_obj
 					  0, 0, (GLint)ctx.outW, (GLint)ctx.outH,
 					  GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
+			/* Detach OBS textures from bridge FBOs before restoring previous bindings */
+			glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE, 0, 0);
+			glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 			glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read_fbo);
 			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw_fbo);
 			if (prev_scissor)
@@ -442,6 +473,8 @@ bool metalfx_process(metalfx_ctx_t *raw_ctx, void *in_tex_obj, void *out_tex_obj
 			}
 
 			id<MTLCommandBuffer> cmd = [ctx.queue commandBuffer];
+			if (!cmd)
+				return false;
 
 			id<MTLBlitCommandEncoder> blit_in = [cmd blitCommandEncoder];
 			[blit_in copyFromTexture:obs_in

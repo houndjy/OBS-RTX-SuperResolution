@@ -10,6 +10,9 @@ const char *PLUGIN_VERSION = "@CMAKE_PROJECT_VERSION@";
 
 void obs_log(int log_level, const char *format, ...)
 {
+	if (!format)
+		return;
+
 	size_t length = 4 + strlen(PLUGIN_NAME) + strlen(format);
 	char *tmpl = (char *)malloc(length + 1);
 	if (!tmpl)
